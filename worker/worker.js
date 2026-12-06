@@ -106,9 +106,9 @@ function fields(input) {
   };
 }
 
-async function createProject(env, ip, input, getImage) {
+async function createProject(env, ip, input, getImage, owner = false) {
   const f = fields(input);
-  await limit(env, 'submit', ip, 5);
+  if (!owner) await limit(env, 'submit', ip, 5);
   const waiting = await env.DB.prepare("SELECT COUNT(*) AS n FROM projects WHERE status='pending'").first();
   if (waiting.n >= 200) throw new HttpError(503, 'The review queue is full. Try again later.');
   const dup = await env.DB.prepare("SELECT id FROM projects WHERE url=? AND status IN ('pending','approved')").bind(f.url).first();
@@ -199,6 +199,12 @@ async function admin(req, env, parts) {
   if (!(await isAdmin(req, env))) {
     await limit(env, 'badkey', ip, 30);
     throw new HttpError(401, 'That admin key is not right.');
+  }
+  // The owner can add projects without the public daily limit.
+  if (req.method === 'POST' && parts.length === 1 && parts[0] === 'add') {
+    const body = await readJson(req);
+    const newId = await createProject(env, ip, body, async () => fromDataUrl(body.screenshot), true);
+    return json({ ok: true, id: newId }, 201);
   }
   if (req.method === 'GET' && parts.length === 0) {
     const status = new URL(req.url).searchParams.get('status') || 'pending';
