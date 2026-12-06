@@ -1,4 +1,4 @@
-const state = { q: '', ai_service: '', category: '', maker: '', sort: 'new', projects: [], total: 0 };
+const state = { q: '', ai_service: '', category: '', maker: '', sort: 'top', projects: [], total: 0 };
 const CATEGORIES = ['Game', 'App', 'Website', 'Art', 'Music', 'Video', 'Writing', 'Tool', 'Other'];
 const SERVICES = ['Claude', 'ChatGPT', 'Gemini', 'Grok', 'Copilot', 'Meta AI', 'Mistral', 'DeepSeek', 'Cursor', 'Lovable', 'Replit', 'Bolt', 'v0', 'Midjourney', 'Suno'];
 const PAGE = 24;
