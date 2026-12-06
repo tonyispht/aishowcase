@@ -7,7 +7,7 @@
 <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Bricolage+Grotesque:opsz,wght@12..96,700;12..96,800&family=Instrument+Sans:wght@400;500;600&display=swap">
 <link rel="stylesheet" href="styles.css">
 <script src="theme.js"></script>
-<title>AI Showcase: review queue</title>
+<title>AI Showcase: owner page</title>
 <meta name="robots" content="noindex">
 <link rel="icon" href="favicon.svg" type="image/svg+xml">
 </head>
@@ -18,12 +18,33 @@
   <button type="button" data-theme-toggle>Light / dark</button>
 </header>
 <main>
-  <section class="intro"><h1>Review queue</h1></section>
+  <section class="intro"><h1>Owner page</h1></section>
   <form id="login" class="actions">
     <input id="key" type="password" placeholder="Admin key" aria-label="Admin key" required style="max-width:340px">
     <button class="primary">Sign in</button>
   </form>
   <div id="panel" hidden>
+    <section aria-labelledby="visitorsTitle">
+      <h2 id="visitorsTitle">Visitors</h2>
+      <div class="actions soundbar">
+        <button type="button" id="sound" aria-pressed="false">Visitor sound: off</button>
+        <select id="soundWhen" aria-label="Play the sound for">
+          <option value="all">Every visit</option>
+          <option value="new">First-time visitors only</option>
+        </select>
+        <button type="button" id="testSound">Test sound</button>
+      </div>
+      <p class="hint" id="soundNote" aria-live="polite"></p>
+      <dl class="tiles" id="tiles"></dl>
+      <h3>Last 14 days</h3>
+      <div class="bars" id="bars" role="img"></div>
+      <div class="split">
+        <div><h3>Recent visits</h3><ul class="plain" id="recent"></ul></div>
+        <div><h3>Where they came from (30 days)</h3><ul class="plain" id="sources"></ul></div>
+      </div>
+      <p class="hint" id="gallery"></p>
+    </section>
+    <h2>Review queue</h2>
     <div class="chips" role="group" aria-label="Show">
       <button type="button" data-tab="pending" aria-pressed="true">Waiting</button>
       <button type="button" data-tab="approved" aria-pressed="false">Live</button>

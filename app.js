@@ -223,6 +223,15 @@ $('#connectButton').addEventListener('click', () => $('#connect').showModal());
 $('#detail').addEventListener('close', () => history.replaceState(null, '', location.pathname));
 $('#mcpUrl').textContent = `${window.API_BASE}/mcp`;
 
+// Counts this visit for the owner's stats. The owner's own signed-in browser is left out.
+function countVisit() {
+  try { if (localStorage.getItem('adminKey')) return; } catch {}
+  if (navigator.webdriver) return;
+  let source = '';
+  try { const host = new URL(document.referrer).hostname; if (host !== location.hostname) source = host; } catch {}
+  fetch(`${window.API_BASE}/api/visit`, { method: 'POST', body: JSON.stringify({ visitor: voterId(), source }), keepalive: true }).catch(() => {});
+}
+
 async function route() {
   const hash = location.hash.slice(1);
   if (hash === 'rules') {
@@ -240,4 +249,5 @@ $('#services').replaceChildren(...SERVICES.map((s) => el('option', { value: s })
 chips();
 loadFilters();
 load().then(route);
+countVisit();
 addEventListener('hashchange', route);

@@ -34,6 +34,7 @@ async function load() {
     const data = await api(`/api/admin?status=${tab}`, { headers: auth() });
     $('#login').hidden = true;
     $('#panel').hidden = false;
+    watchVisitors();
     $('#list').replaceChildren(...(await Promise.all(data.projects.map(item))));
     $('#message').textContent = data.projects.length ? `${data.projects.length} here` : 'Nothing here.';
   } catch (e) {
@@ -41,6 +42,112 @@ async function load() {
     $('#login').hidden = false;
     $('#panel').hidden = true;
   }
+}
+
+/* ---------- Visitors: stats and the arrival sound ---------- */
+let seen = null; // number of the newest visit already accounted for
+let watching = false;
+let checking = false;
+let audio = null;
+let soundOn = false;
+try {
+  soundOn = localStorage.getItem('visitSound') === 'on';
+  $('#soundWhen').value = localStorage.getItem('visitSoundWhen') === 'new' ? 'new' : 'all';
+} catch {}
+const remember = (k, v) => { try { localStorage.setItem(k, v); } catch {} };
+
+function paintSound() {
+  $('#sound').textContent = `Visitor sound: ${soundOn ? 'on' : 'off'}`;
+  $('#sound').setAttribute('aria-pressed', String(soundOn));
+  $('#soundNote').textContent = !soundOn ? ''
+    : audio?.state === 'running' ? 'Keep this page open to hear visitors arrive. It checks every 10 seconds.'
+    : 'Tap anywhere on this page to let your browser play the sound.';
+}
+
+// Browsers only allow sound after a tap or key press, so this runs from those.
+function unlockAudio() {
+  audio ||= new AudioContext();
+  audio.onstatechange = paintSound;
+  return audio.resume().then(paintSound);
+}
+
+// Two rising notes for a returning visitor, three for someone new.
+function chime(fresh) {
+  if (audio?.state !== 'running') return;
+  (fresh ? [659, 880, 1319] : [659, 880]).forEach((hz, i) => {
+    const t = audio.currentTime + i * 0.14;
+    const osc = audio.createOscillator();
+    const gain = audio.createGain();
+    osc.frequency.value = hz;
+    gain.gain.setValueAtTime(0.0001, t);
+    gain.gain.exponentialRampToValueAtTime(0.35, t + 0.02);
+    gain.gain.exponentialRampToValueAtTime(0.0001, t + 0.5);
+    osc.connect(gain).connect(audio.destination);
+    osc.start(t);
+    osc.stop(t + 0.55);
+  });
+}
+
+const when = (at) => new Date(at).toLocaleString([], { month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit' });
+
+async function loadStats() {
+  const s = await api(`/api/admin/stats?tz=${new Date().getTimezoneOffset()}`, { headers: auth() });
+  $('#tiles').replaceChildren(...[['Today', s.today], ['Last 7 days', s.week], ['Last 30 days', s.month], ['All time', s.all]].map(([name, v]) =>
+    el('div', {}, el('dt', {}, name), el('dd', {}, String(v.visitors)), el('dd', { className: 'hint' }, `${v.visitors === 1 ? 'visitor' : 'visitors'}, ${v.visits} ${v.visits === 1 ? 'visit' : 'visits'}`))));
+  const top = Math.max(1, ...s.days.map((d) => d.visits));
+  const label = (d) => new Date(d.at + 12 * 3600_000).toLocaleDateString([], { month: 'short', day: 'numeric' });
+  $('#bars').setAttribute('aria-label', `Visits per day: ${s.days.map((d) => `${label(d)} ${d.visits}`).join(', ')}`);
+  $('#bars').replaceChildren(...s.days.map((d) => {
+    const bar = el('i', {});
+    bar.style.height = `${(d.visits / top) * 100}%`;
+    return el('div', { title: `${label(d)}: ${d.visits} visits, ${d.fresh} first-time` },
+      el('span', {}, d.visits ? String(d.visits) : ''), el('b', {}, bar), el('small', {}, String(new Date(d.at + 12 * 3600_000).getDate())));
+  }));
+  $('#recent').replaceChildren(...(s.recent.length ? s.recent.map((v) =>
+    el('li', {}, el('span', {}, when(v.at)), el('span', { className: 'hint' }, `${v.is_new ? 'First time' : 'Returning'}${v.source ? `, from ${v.source}` : ''}`)))
+    : [el('li', { className: 'hint' }, 'No visits counted yet.')]));
+  $('#sources').replaceChildren(...(s.sources.length ? s.sources.map((x) =>
+    el('li', {}, el('span', {}, x.name || 'Direct or unknown'), el('span', { className: 'hint' }, String(x.n))))
+    : [el('li', { className: 'hint' }, 'Nothing yet.')]));
+  $('#gallery').textContent = `Gallery: ${s.gallery.live} live, ${s.gallery.waiting} waiting, ${s.gallery.ratings} ratings. Your own signed-in browser is not counted.`;
+}
+
+async function checkVisitors() {
+  if (checking) return;
+  checking = true;
+  try {
+    const p = await api(`/api/admin/pulse?after=${seen ?? 0}`, { headers: auth() });
+    const first = seen === null;
+    seen = p.latest;
+    if (!first && p.visits) {
+      if (soundOn && (p.fresh || $('#soundWhen').value === 'all')) chime(p.fresh > 0);
+    }
+    if (first || p.visits) await loadStats();
+  } catch (e) {
+    $('#gallery').textContent = `Stats are not updating: ${e.message}`;
+  } finally { checking = false; }
+}
+
+function watchVisitors() {
+  if (watching) return;
+  watching = true;
+  paintSound();
+  checkVisitors();
+  // A worker keeps the 10 second beat when this tab is in the background, where page timers slow down.
+  const beat = new Worker(URL.createObjectURL(new Blob(['setInterval(() => postMessage(0), 10000)'], { type: 'text/javascript' })));
+  beat.onmessage = checkVisitors;
+}
+
+$('#sound').addEventListener('click', async () => {
+  soundOn = !soundOn;
+  remember('visitSound', soundOn ? 'on' : 'off');
+  paintSound();
+  if (soundOn) { await unlockAudio(); chime(false); }
+});
+$('#testSound').addEventListener('click', async () => { await unlockAudio(); chime(true); });
+$('#soundWhen').addEventListener('change', (e) => remember('visitSoundWhen', e.target.value));
+for (const type of ['pointerdown', 'keydown']) {
+  document.addEventListener(type, () => { if (soundOn && audio?.state !== 'running') unlockAudio(); });
 }
 
 $('#login').addEventListener('submit', (e) => {

@@ -3,7 +3,7 @@
 A public gallery of AI-made projects: submissions, screenshots, star ratings, search, and light/dark themes.
 
 - Gallery: https://tonyispht.github.io/aishowcase/
-- Review queue (owner): https://tonyispht.github.io/aishowcase/admin.html
+- Owner page (review queue and visitor stats): https://tonyispht.github.io/aishowcase/admin.html
 - AI connector (MCP): https://ai-showcase-api.tonyispht.workers.dev/mcp
 
 ## Layout
@@ -15,3 +15,7 @@ To change the admin key, edit the `ADMIN_KEY` secret on the Worker in the Cloudf
 ## Phone alerts
 
 New public submissions send a push through [ntfy](https://ntfy.sh). Set the Worker secret `NTFY_TOPIC` to a long random name and subscribe to it in the ntfy app. Keep the name private. The review page has a "Send test alert" button.
+
+## Visitor stats and sound
+
+The gallery counts a visit when a browser opens it after at least 30 minutes away. Only a salted hash of a random browser ID and the referring site's name are stored. The owner page shows the totals and can chime on new visits while it is open.

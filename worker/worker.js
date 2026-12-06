@@ -213,6 +213,57 @@ async function image(req, env, id) {
   });
 }
 
+const VISIT_GAP = 30 * 60_000;
+const BOTS = /bot|crawl|spider|preview|facebookexternalhit|headless|lighthouse/i;
+
+// One visit = one browser opening the site after at least 30 minutes away.
+// Only a salted hash of the browser's random ID and the referring site's name are kept.
+async function recordVisit(req, env, body) {
+  const raw = typeof body.visitor === 'string' && /^[A-Za-z0-9-]{16,64}$/.test(body.visitor) ? body.visitor : null;
+  if (!raw || BOTS.test(req.headers.get('User-Agent') || '')) return;
+  const id = await sha(env.SALT + 'visit:' + raw);
+  const now = Date.now();
+  const known = await env.DB.prepare('SELECT last_at FROM visitors WHERE id=?').bind(id).first();
+  if (known && now - known.last_at < VISIT_GAP) {
+    await env.DB.prepare('UPDATE visitors SET last_at=? WHERE id=?').bind(now, id).run();
+    return;
+  }
+  try { await limit(env, 'visit', await ipHash(req, env), 60); } catch (e) { if (e instanceof HttpError) return; throw e; }
+  const source = typeof body.source === 'string' && /^[a-z0-9.-]{1,80}$/i.test(body.source) ? body.source.toLowerCase() : '';
+  await env.DB.batch([
+    env.DB.prepare('INSERT INTO visitors VALUES (?1,?2,?2) ON CONFLICT(id) DO UPDATE SET last_at=?2').bind(id, now),
+    env.DB.prepare('INSERT INTO visits (visitor,at,is_new,source) VALUES (?,?,?,?)').bind(id, now, known ? 0 : 1, source),
+  ]);
+}
+
+// Cheap check the owner page repeats: what has arrived since visit number `after`?
+async function pulse(env, after) {
+  const row = await env.DB.prepare('SELECT COUNT(*) AS visits, COALESCE(SUM(is_new),0) AS fresh, MAX(n) AS latest FROM visits WHERE n>?').bind(after).first();
+  return { visits: row.visits, fresh: row.fresh, latest: row.latest ?? after };
+}
+
+// `tz` is the browser's getTimezoneOffset(), so days start at the owner's midnight.
+async function stats(env, tz) {
+  const shift = Math.min(Math.max(parseInt(tz, 10) || 0, -900), 900) * 60_000;
+  const today = Math.floor((Date.now() - shift) / DAY) * DAY + shift;
+  const first = today - 13 * DAY;
+  const q = (sql, ...args) => env.DB.prepare(sql).bind(...args);
+  const span = (since) => q('SELECT COUNT(*) AS visits, COUNT(DISTINCT visitor) AS visitors FROM visits WHERE at>=?', since);
+  const [day, week, month, all, daily, sources, recent, gallery] = (await env.DB.batch([
+    span(today), span(today - 6 * DAY), span(today - 29 * DAY), span(0),
+    q('SELECT CAST((at-?1)/86400000 AS INTEGER) AS day, COUNT(*) AS visits, SUM(is_new) AS fresh FROM visits WHERE at>=?1 GROUP BY day', first),
+    q('SELECT source AS name, COUNT(*) AS n FROM visits WHERE at>=? GROUP BY source ORDER BY n DESC LIMIT 8', today - 29 * DAY),
+    q('SELECT at, is_new, source FROM visits ORDER BY n DESC LIMIT 10'),
+    q("SELECT (SELECT COUNT(*) FROM projects WHERE status='approved') AS live, (SELECT COUNT(*) FROM projects WHERE status='pending') AS waiting, (SELECT COUNT(*) FROM ratings) AS ratings"),
+  ])).map((r) => r.results);
+  const byDay = new Map(daily.map((d) => [d.day, d]));
+  return {
+    today: day[0], week: week[0], month: month[0], all: all[0],
+    days: Array.from({ length: 14 }, (_, i) => ({ at: first + i * DAY, visits: byDay.get(i)?.visits || 0, fresh: byDay.get(i)?.fresh || 0 })),
+    sources, recent, gallery: gallery[0],
+  };
+}
+
 async function admin(req, env, parts) {
   const ip = await ipHash(req, env);
   if (!(await isAdmin(req, env))) {
@@ -222,6 +273,10 @@ async function admin(req, env, parts) {
   if (req.method === 'POST' && parts.length === 1 && parts[0] === 'test-alert') {
     if (!(await alertOwner(env, 'Test alert. New submissions will show up like this.'))) throw new HttpError(502, 'The alert could not be sent. Try again in a few minutes.');
     return json({ ok: true });
+  }
+  if (req.method === 'GET' && parts.length === 1 && (parts[0] === 'stats' || parts[0] === 'pulse')) {
+    const p = new URL(req.url).searchParams;
+    return json(parts[0] === 'stats' ? await stats(env, p.get('tz')) : await pulse(env, Math.max(parseInt(p.get('after'), 10) || 0, 0)));
   }
   // The owner can add projects without the public daily limit.
   if (req.method === 'POST' && parts.length === 1 && parts[0] === 'add') {
@@ -342,6 +397,10 @@ async function route(req, env) {
   if (parts[0] !== 'api') throw new HttpError(404, 'Not found.');
   const [, area, id, action] = parts;
   if (area === 'admin') return admin(req, env, parts.slice(2));
+  if (area === 'visit' && req.method === 'POST') {
+    await recordVisit(req, env, await readJson(req));
+    return json({ ok: true });
+  }
   if (area === 'facets' && req.method === 'GET') {
     const group = (col) => env.DB.prepare(`SELECT ${col} AS name, COUNT(*) AS n FROM projects WHERE status='approved' GROUP BY ${col} ORDER BY n DESC, name`).all();
     const [s, c] = await Promise.all([group('ai_service'), group('category')]);
