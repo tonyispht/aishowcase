@@ -49,6 +49,13 @@ $('#login').addEventListener('submit', (e) => {
   try { localStorage.setItem('adminKey', key); } catch {}
   load();
 });
+$('#testAlert').addEventListener('click', async () => {
+  $('#message').textContent = 'Sending';
+  try {
+    await api('/api/admin/test-alert', { method: 'POST', headers: auth() });
+    $('#message').textContent = 'Test alert sent. Check your phone.';
+  } catch (e) { $('#message').textContent = e.message; }
+});
 $('#signout').addEventListener('click', () => { try { localStorage.removeItem('adminKey'); } catch {} location.reload(); });
 document.querySelectorAll('[data-tab]').forEach((b) => b.addEventListener('click', () => {
   tab = b.dataset.tab;

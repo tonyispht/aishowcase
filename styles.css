@@ -45,6 +45,9 @@ textarea{resize:vertical;min-height:88px}
 .empty p{color:var(--muted);margin:8px 0 18px}
 .more{display:flex;justify-content:center;margin-top:48px}
 footer{margin-top:72px;border-top:1px solid var(--line);padding:24px 0 48px;color:var(--muted);display:flex;gap:18px;flex-wrap:wrap}
+footer{align-items:center}
+.coffee{margin-left:auto;background:#ffdd00;border-color:#ffdd00;color:#17191f}
+dialog li{margin-bottom:6px}
 dialog{border:1px solid var(--line);border-radius:14px;background:var(--wall);color:var(--ink);padding:0;width:min(760px,calc(100% - 24px));max-height:calc(100dvh - 24px)}
 dialog::backdrop{background:#0a0c14b8}
 .sheet{padding:clamp(18px,4vw,32px)}

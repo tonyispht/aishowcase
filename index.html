@@ -9,6 +9,19 @@
 <script src="theme.js"></script>
 <title>AI Showcase: a gallery of AI-made projects</title>
 <meta name="description" content="Browse, rate and share projects people made with AI.">
+<link rel="canonical" href="https://tonyispht.github.io/aishowcase/">
+<link rel="icon" href="favicon.svg" type="image/svg+xml">
+<link rel="apple-touch-icon" href="apple-touch-icon.png">
+<meta property="og:type" content="website">
+<meta property="og:site_name" content="AI Showcase">
+<meta property="og:title" content="AI Showcase: a gallery of AI-made projects">
+<meta property="og:description" content="Games, apps and art people made with AI. Rate them and share yours.">
+<meta property="og:url" content="https://tonyispht.github.io/aishowcase/">
+<meta property="og:image" content="https://tonyispht.github.io/aishowcase/preview.jpg">
+<meta property="og:image:width" content="1200">
+<meta property="og:image:height" content="630">
+<meta property="og:image:alt" content="AI Showcase, with screenshots of four AI-made projects">
+<meta name="twitter:card" content="summary_large_image">
 </head>
 <body>
 <div class="shell">
@@ -46,6 +59,9 @@
 </main>
 <footer>
   <span>Projects belong to their makers. Links lead to other sites.</span>
+  <button type="button" class="linkish" data-rules>House rules</button>
+  <a href="https://github.com/tonyispht/aishowcase/issues/new" target="_blank" rel="noopener noreferrer">Contact</a>
+  <a class="button coffee" href="https://buymeacoffee.com/Tonyispht" target="_blank" rel="noopener noreferrer">☕ Buy me a coffee</a>
 </footer>
 </div>
 
@@ -70,13 +86,28 @@
       </label>
       <input name="website" class="trap" tabindex="-1" autocomplete="off" aria-hidden="true">
       <p class="error wide" id="formError" role="alert"></p>
-      <div class="wide actions"><button class="primary" id="send">Send for review</button><span class="by">It appears once approved.</span></div>
+      <div class="wide actions"><button class="primary" id="send">Send for review</button><span class="by">It appears once approved. <button type="button" class="linkish" data-rules>House rules</button></span></div>
     </form>
     <div id="thanks" hidden>
       <p><strong>Sent for review.</strong> Your project will appear in the gallery once it is approved.</p>
       <button type="button" class="primary" data-close>Done</button>
     </div>
     <datalist id="services"></datalist>
+  </div>
+</dialog>
+
+<dialog id="rules" aria-labelledby="rulesTitle">
+  <div class="sheet">
+    <div class="sheet-head"><h2 id="rulesTitle">House rules</h2><button type="button" data-close>Close</button></div>
+    <ul>
+      <li>Share something you made with AI, or have permission to share.</li>
+      <li>The link must work and lead to the project itself.</li>
+      <li>Use a real screenshot of your project.</li>
+      <li>No adult content, hate, scams, malware or copied work.</li>
+      <li>Every submission is reviewed, and anything can be declined or removed.</li>
+    </ul>
+    <p>To change or remove a listing, <a href="https://github.com/tonyispht/aishowcase/issues/new" target="_blank" rel="noopener noreferrer">send a request on GitHub</a> with the project name. Requests there are public, so leave out personal details.</p>
+    <p class="by">To limit spam and repeat ratings, the site stores a scrambled form of your IP address.</p>
   </div>
 </dialog>
 

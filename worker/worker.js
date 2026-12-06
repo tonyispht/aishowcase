@@ -106,6 +106,24 @@ function fields(input) {
   };
 }
 
+// Phone alert through ntfy.sh. NTFY_TOPIC is a secret; without it nothing is sent.
+// A failed alert never blocks a submission.
+async function alertOwner(env, message) {
+  if (!env.NTFY_TOPIC) return false;
+  try {
+    const res = await fetch(env.NTFY_URL || 'https://ntfy.sh/', {
+      method: 'POST',
+      body: JSON.stringify({ topic: env.NTFY_TOPIC, title: 'AI Showcase', message, click: `${env.SITE_URL}admin.html` }),
+      signal: AbortSignal.timeout(4000),
+    });
+    if (!res.ok) console.error('alert failed', res.status);
+    return res.ok;
+  } catch (e) {
+    console.error('alert failed', e.message);
+    return false;
+  }
+}
+
 async function createProject(env, ip, input, getImage, owner = false) {
   const f = fields(input);
   if (!owner) await limit(env, 'submit', ip, 5);
@@ -121,6 +139,7 @@ async function createProject(env, ip, input, getImage, owner = false) {
     ).bind(id, f.title, f.url, f.description, f.maker, f.maker_url, f.category, f.ai_service, f.ai_model, ip, Date.now()),
     env.DB.prepare('INSERT INTO images VALUES (?,?,?)').bind(id, image.mime, image.bytes),
   ]);
+  if (!owner) await alertOwner(env, `New project waiting for review: ${f.title}`);
   return id;
 }
 
@@ -199,6 +218,10 @@ async function admin(req, env, parts) {
   if (!(await isAdmin(req, env))) {
     await limit(env, 'badkey', ip, 30);
     throw new HttpError(401, 'That admin key is not right.');
+  }
+  if (req.method === 'POST' && parts.length === 1 && parts[0] === 'test-alert') {
+    if (!(await alertOwner(env, 'Test alert. New submissions will show up like this.'))) throw new HttpError(502, 'The alert could not be sent. Try again in a few minutes.');
+    return json({ ok: true });
   }
   // The owner can add projects without the public daily limit.
   if (req.method === 'POST' && parts.length === 1 && parts[0] === 'add') {

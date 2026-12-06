@@ -217,6 +217,7 @@ function chips() {
   $('#chips').replaceChildren(...['', ...CATEGORIES].map((c) =>
     el('button', { type: 'button', 'aria-pressed': String(state.category === c), onclick: () => { state.category = c; chips(); load(); } }, c || 'Everything')));
 }
+document.querySelectorAll('[data-rules]').forEach((b) => b.addEventListener('click', () => $('#rules').showModal()));
 document.querySelectorAll('[data-share]').forEach((b) => b.addEventListener('click', () => openSubmit()));
 $('#connectButton').addEventListener('click', () => $('#connect').showModal());
 $('#detail').addEventListener('close', () => history.replaceState(null, '', location.pathname));
@@ -224,7 +225,9 @@ $('#mcpUrl').textContent = `${window.API_BASE}/mcp`;
 
 async function route() {
   const hash = location.hash.slice(1);
-  if (hash.startsWith('p=')) {
+  if (hash === 'rules') {
+    $('#rules').showModal();
+  } else if (hash.startsWith('p=')) {
     try { open(await api(`/api/projects/${encodeURIComponent(hash.slice(2))}`)); } catch (e) { $('#count').textContent = e.message; }
   } else if (hash === 'submit' || hash.startsWith('submit&')) {
     openSubmit(new URLSearchParams(hash.slice(7)));
