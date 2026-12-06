@@ -208,6 +208,12 @@ async function admin(req, env, parts) {
     return json({ projects: rows.results.map(shape) });
   }
   const [id, action] = parts;
+  if (req.method === 'POST' && action === 'image') {
+    const shot = fromDataUrl((await readJson(req)).screenshot);
+    const r = await env.DB.prepare('UPDATE images SET mime=?, data=? WHERE project_id=?').bind(shot.mime, shot.bytes, id).run();
+    if (!r.meta.changes) throw new HttpError(404, 'Project not found.');
+    return json({ ok: true });
+  }
   if (req.method === 'POST' && (action === 'approve' || action === 'hide')) {
     const r = await env.DB.prepare('UPDATE projects SET status=?, reports=0 WHERE id=?').bind(action === 'approve' ? 'approved' : 'hidden', id).run();
     if (!r.meta.changes) throw new HttpError(404, 'Project not found.');
