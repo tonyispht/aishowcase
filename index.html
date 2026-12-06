@@ -1,0 +1,99 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Bricolage+Grotesque:opsz,wght@12..96,700;12..96,800&family=Instrument+Sans:wght@400;500;600&display=swap">
+<link rel="stylesheet" href="styles.css">
+<script src="theme.js"></script>
+<title>Made With: a gallery of AI-made projects</title>
+<meta name="description" content="Browse, rate and share projects people made with AI.">
+</head>
+<body>
+<div class="shell">
+<header>
+  <a class="wordmark" href="./">Made With</a>
+  <button type="button" data-theme-toggle>Light / dark</button>
+  <button type="button" id="connectButton">Connect your AI</button>
+  <button type="button" class="primary" data-share>Share a project</button>
+</header>
+<main>
+  <section class="intro">
+    <h1>Things people made with AI.</h1>
+    <p>Games, apps, art and more, from any model. Find something you would never have come across, rate it, and hang up your own.</p>
+  </section>
+  <section class="controls" aria-label="Find projects">
+    <input id="search" type="search" placeholder="Search by name, maker or model" aria-label="Search projects">
+    <select id="service" aria-label="AI service"><option value="">Any AI</option></select>
+    <select id="sort" aria-label="Sort order">
+      <option value="new">Newest first</option>
+      <option value="top">Top rated</option>
+      <option value="popular">Most rated</option>
+      <option value="random">Shuffled</option>
+    </select>
+    <button type="button" id="surprise">Surprise me</button>
+  </section>
+  <div class="chips" id="chips" role="group" aria-label="Category"></div>
+  <div class="status"><span id="count" aria-live="polite">Loading projects</span><button type="button" class="linkish" id="clear" hidden>Clear filters</button></div>
+  <ul class="grid" id="grid"></ul>
+  <div class="empty" id="empty" hidden>
+    <h2 id="emptyTitle"></h2>
+    <p id="emptyText"></p>
+    <button type="button" class="primary" data-share>Share a project</button>
+  </div>
+  <div class="more"><button type="button" id="more" hidden>Show more</button></div>
+</main>
+<footer>
+  <span>Projects belong to their makers. Links lead to other sites.</span>
+  <a href="admin.html">Owner sign in</a>
+</footer>
+</div>
+
+<dialog id="detail" aria-label="Project details"><div class="sheet"></div></dialog>
+
+<dialog id="submit" aria-labelledby="submitTitle">
+  <div class="sheet">
+    <div class="sheet-head"><h2 id="submitTitle">Share a project</h2><button type="button" data-close>Close</button></div>
+    <form class="fields" id="form">
+      <label>Project name<input name="title" required maxlength="80"></label>
+      <label>Project link<input name="url" type="url" required maxlength="500" placeholder="https://"></label>
+      <label>Your name or handle<input name="maker" required maxlength="50"></label>
+      <label><span>Your profile link <small>(optional)</small></span><input name="maker_url" type="url" maxlength="500" placeholder="https://"></label>
+      <label>AI service<input name="ai_service" required maxlength="40" list="services" placeholder="Claude, ChatGPT, Gemini"></label>
+      <label>Model<input name="ai_model" required maxlength="60" placeholder="Claude Sonnet 5.5"></label>
+      <label class="wide">Category<select name="category" id="category"></select></label>
+      <label class="wide"><span>What is it? <small>(optional)</small></span><textarea name="description" maxlength="600"></textarea></label>
+      <label class="wide drop" id="drop">
+        <img id="preview" alt="Your screenshot" hidden>
+        <span id="dropText">Tap to choose, drop or paste a screenshot</span>
+        <input id="file" type="file" accept="image/*" class="trap">
+      </label>
+      <input name="website" class="trap" tabindex="-1" autocomplete="off" aria-hidden="true">
+      <p class="error wide" id="formError" role="alert"></p>
+      <div class="wide actions"><button class="primary" id="send">Send for review</button><span class="by">It appears once approved.</span></div>
+    </form>
+    <div id="thanks" hidden>
+      <p><strong>Sent for review.</strong> Your project will appear in the gallery once it is approved.</p>
+      <button type="button" class="primary" data-close>Done</button>
+    </div>
+    <datalist id="services"></datalist>
+  </div>
+</dialog>
+
+<dialog id="connect" aria-labelledby="connectTitle">
+  <div class="sheet">
+    <div class="sheet-head"><h2 id="connectTitle">Connect your AI</h2><button type="button" data-close>Close</button></div>
+    <p>If your AI app supports MCP connectors, add this address as a custom connector. No sign-in is needed.</p>
+    <pre id="mcpUrl"></pre>
+    <p>Then ask it:</p>
+    <pre>Share the project we just built on Made With.</pre>
+    <p>Your assistant fills in the details. If it has no public link to a screenshot, it gives you a prefilled form where you attach one.</p>
+  </div>
+</dialog>
+
+<script src="config.js"></script>
+<script src="common.js"></script>
+<script src="app.js"></script>
+</body>
+</html>

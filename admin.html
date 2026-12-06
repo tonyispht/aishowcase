@@ -1,0 +1,42 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Bricolage+Grotesque:opsz,wght@12..96,700;12..96,800&family=Instrument+Sans:wght@400;500;600&display=swap">
+<link rel="stylesheet" href="styles.css">
+<script src="theme.js"></script>
+<title>Made With: review queue</title>
+<meta name="robots" content="noindex">
+</head>
+<body>
+<div class="shell">
+<header>
+  <a class="wordmark" href="./">Made With</a>
+  <button type="button" data-theme-toggle>Light / dark</button>
+</header>
+<main>
+  <section class="intro"><h1>Review queue</h1></section>
+  <form id="login" class="actions">
+    <input id="key" type="password" placeholder="Admin key" aria-label="Admin key" required style="max-width:340px">
+    <button class="primary">Sign in</button>
+  </form>
+  <div id="panel" hidden>
+    <div class="chips" role="group" aria-label="Show">
+      <button type="button" data-tab="pending" aria-pressed="true">Waiting</button>
+      <button type="button" data-tab="approved" aria-pressed="false">Live</button>
+      <button type="button" data-tab="reported" aria-pressed="false">Reported</button>
+      <button type="button" data-tab="hidden" aria-pressed="false">Hidden</button>
+      <button type="button" id="signout">Sign out</button>
+    </div>
+  </div>
+  <div class="status" id="message" aria-live="polite"></div>
+  <ul class="grid" id="list"></ul>
+</main>
+</div>
+<script src="config.js"></script>
+<script src="common.js"></script>
+<script src="admin.js"></script>
+</body>
+</html>

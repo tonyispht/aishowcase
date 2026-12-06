@@ -1,0 +1,26 @@
+CREATE TABLE IF NOT EXISTS projects (
+  id TEXT PRIMARY KEY,
+  title TEXT NOT NULL,
+  url TEXT NOT NULL,
+  description TEXT NOT NULL DEFAULT '',
+  maker TEXT NOT NULL,
+  maker_url TEXT NOT NULL DEFAULT '',
+  category TEXT NOT NULL,
+  ai_service TEXT NOT NULL,
+  ai_model TEXT NOT NULL,
+  status TEXT NOT NULL DEFAULT 'pending',
+  rating_sum INTEGER NOT NULL DEFAULT 0,
+  rating_count INTEGER NOT NULL DEFAULT 0,
+  reports INTEGER NOT NULL DEFAULT 0,
+  ip_hash TEXT NOT NULL,
+  created_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_projects_status ON projects(status, created_at);
+CREATE TABLE IF NOT EXISTS images (project_id TEXT PRIMARY KEY, mime TEXT NOT NULL, data BLOB NOT NULL);
+CREATE TABLE IF NOT EXISTS ratings (
+  project_id TEXT NOT NULL, voter TEXT NOT NULL, ip_hash TEXT NOT NULL,
+  stars INTEGER NOT NULL, updated_at INTEGER NOT NULL,
+  PRIMARY KEY (project_id, voter)
+);
+CREATE TABLE IF NOT EXISTS events (kind TEXT NOT NULL, ip_hash TEXT NOT NULL, created_at INTEGER NOT NULL);
+CREATE INDEX IF NOT EXISTS idx_events ON events(kind, ip_hash, created_at);
