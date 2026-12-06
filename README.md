@@ -1,4 +1,4 @@
-# Made With
+# AI Showcase
 
 A public gallery of AI-made projects: submissions, screenshots, star ratings, search, and light/dark themes.
 
