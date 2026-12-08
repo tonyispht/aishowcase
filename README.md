@@ -1,6 +1,6 @@
 # AI Showcase
 
-A public gallery of AI-made projects: submissions, screenshots, star ratings, search, and light/dark themes.
+A public gallery of AI-made projects: submissions, screenshots, star ratings, comments, search, and light/dark themes.
 
 - Gallery: https://tonyispht.github.io/aishowcase/
 - Owner page (review queue and visitor stats): https://tonyispht.github.io/aishowcase/admin.html
@@ -15,6 +15,10 @@ To change the admin key, edit the `ADMIN_KEY` secret on the Worker in the Cloudf
 ## Phone alerts
 
 New public submissions send a push through [ntfy](https://ntfy.sh). Set the Worker secret `NTFY_TOPIC` to a long random name and subscribe to it in the ntfy app. Keep the name private. The review page has a "Send test alert" button.
+
+## Comments
+
+Comments appear immediately. Links are refused, each network can post 20 a day, and three reports hide a comment until it is reviewed under Comments on the owner page.
 
 ## Visitor stats and sound
 

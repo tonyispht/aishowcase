@@ -143,7 +143,8 @@ async function createProject(env, ip, input, getImage, owner = false) {
   return id;
 }
 
-const PUBLIC = 'id,title,url,description,maker,maker_url,category,ai_service,ai_model,rating_sum,rating_count,created_at';
+const PUBLIC = 'id,title,url,description,maker,maker_url,category,ai_service,ai_model,rating_sum,rating_count,created_at,' +
+  "(SELECT COUNT(*) FROM comments WHERE comments.project_id=projects.id AND comments.status='visible') AS comment_count";
 function shape(row) {
   const { rating_sum, rating_count, ...rest } = row;
   return { ...rest, rating: rating_count ? rating_sum / rating_count : 0, rating_count };
@@ -202,6 +203,43 @@ async function rate(env, ip, id, body) {
     ).bind(id),
   ]);
   return shape(await getProject(env, id));
+}
+
+/* ---------- comments ---------- */
+const COMMENT_PAGE = 20;
+const HIDE_AT = 3; // reports from different visitors that take a comment down until the owner looks
+
+async function listComments(env, id, before) {
+  if (!(await getProject(env, id))) throw new HttpError(404, 'Project not found.');
+  const rows = await env.DB.prepare("SELECT id,name,body,created_at FROM comments WHERE project_id=? AND status='visible' AND id<? ORDER BY id DESC LIMIT ?")
+    .bind(id, before || Number.MAX_SAFE_INTEGER, COMMENT_PAGE + 1).all();
+  const total = await env.DB.prepare("SELECT COUNT(*) AS n FROM comments WHERE project_id=? AND status='visible'").bind(id).first();
+  return { total: total.n, more: rows.results.length > COMMENT_PAGE, comments: rows.results.slice(0, COMMENT_PAGE) };
+}
+
+async function addComment(env, ctx, ip, id, input) {
+  const name = text(input.name, 'your name', 40);
+  // Line breaks are kept; other control characters are not.
+  const body = (typeof input.body === 'string' ? input.body : '')
+    .replace(/\r\n?/g, '\n').replace(/[\u0000-\u0009\u000b-\u001f\u007f]+/g, ' ').replace(/\n{3,}/g, '\n\n').trim();
+  if (!body) throw new HttpError(400, 'Write a comment first.');
+  if (body.length > 500) throw new HttpError(400, 'Keep your comment under 500 characters.');
+  if (/https?:\/\/|www\./i.test(`${name} ${body}`)) throw new HttpError(400, 'Links are not allowed in comments.');
+  const project = await getProject(env, id);
+  if (!project) throw new HttpError(404, 'Project not found.');
+  const dup = await env.DB.prepare('SELECT 1 AS x FROM comments WHERE project_id=? AND ip_hash=? AND body=?').bind(id, ip, body).first();
+  if (dup) throw new HttpError(409, 'You already posted that comment.');
+  await limit(env, 'comment', ip, 20);
+  const now = Date.now();
+  const r = await env.DB.prepare('INSERT INTO comments (project_id,name,body,ip_hash,created_at) VALUES (?,?,?,?,?)').bind(id, name, body, ip, now).run();
+  ctx.waitUntil(alertOwner(env, `New comment on ${project.title} from ${name}: ${body.slice(0, 140)}`));
+  return { id: r.meta.last_row_id, name, body, created_at: now };
+}
+
+async function reportComment(env, ip, id, comment) {
+  await limit(env, `creport:${comment}`, ip, 1);
+  await env.DB.prepare("UPDATE comments SET reports=reports+1, status=CASE WHEN reports+1>=? THEN 'hidden' ELSE status END WHERE id=? AND project_id=?")
+    .bind(HIDE_AT, comment, id).run();
 }
 
 async function image(req, env, id) {
@@ -284,6 +322,24 @@ async function admin(req, env, parts) {
     const newId = await createProject(env, ip, body, async () => fromDataUrl(body.screenshot), true);
     return json({ ok: true, id: newId }, 201);
   }
+  if (parts[0] === 'comments') {
+    const [, comment, action] = parts;
+    if (req.method === 'GET' && !comment) {
+      const rows = await env.DB.prepare(
+        'SELECT c.id,c.name,c.body,c.status,c.reports,c.created_at,c.project_id,p.title FROM comments c JOIN projects p ON p.id=c.project_id ORDER BY (c.reports>0) DESC, c.id DESC LIMIT 200'
+      ).all();
+      return json({ comments: rows.results });
+    }
+    if (req.method === 'POST' && (action === 'show' || action === 'hide')) {
+      await env.DB.prepare('UPDATE comments SET status=?, reports=0 WHERE id=?').bind(action === 'show' ? 'visible' : 'hidden', comment).run();
+      return json({ ok: true });
+    }
+    if (req.method === 'DELETE' && comment && !action) {
+      await env.DB.prepare('DELETE FROM comments WHERE id=?').bind(comment).run();
+      return json({ ok: true });
+    }
+    throw new HttpError(404, 'Not found.');
+  }
   if (req.method === 'GET' && parts.length === 0) {
     const status = new URL(req.url).searchParams.get('status') || 'pending';
     const cond = status === 'reported' ? 'reports>0' : 'status=?';
@@ -304,7 +360,7 @@ async function admin(req, env, parts) {
     return json({ ok: true });
   }
   if (req.method === 'DELETE' && id && !action) {
-    await env.DB.batch(['projects WHERE id', 'images WHERE project_id', 'ratings WHERE project_id'].map((t) => env.DB.prepare(`DELETE FROM ${t}=?`).bind(id)));
+    await env.DB.batch(['projects WHERE id', 'images WHERE project_id', 'ratings WHERE project_id', 'comments WHERE project_id'].map((t) => env.DB.prepare(`DELETE FROM ${t}=?`).bind(id)));
     return json({ ok: true });
   }
   throw new HttpError(404, 'Not found.');
@@ -387,7 +443,7 @@ async function mcp(req, env) {
   return json({ jsonrpc: '2.0', id: msg.id, error: { code: -32601, message: 'Method not found' } });
 }
 
-async function route(req, env) {
+async function route(req, env, ctx) {
   const url = new URL(req.url);
   const parts = url.pathname.split('/').filter(Boolean);
   if (req.method === 'OPTIONS') return new Response(null, { status: 204, headers: CORS });
@@ -419,6 +475,19 @@ async function route(req, env) {
     if (!row) throw new HttpError(404, 'Project not found.');
     return json(shape(row));
   }
+  if (action === 'comments') {
+    const [, , , , comment, verb] = parts;
+    if (!comment && req.method === 'GET') return json(await listComments(env, id, parseInt(url.searchParams.get('before'), 10) || 0));
+    if (!comment && req.method === 'POST') {
+      const body = await readJson(req);
+      if (body.website) return json({ ok: true }, 201); // hidden field only bots fill in
+      return json(await addComment(env, ctx, await ipHash(req, env), id, body), 201);
+    }
+    if (verb === 'report' && req.method === 'POST') {
+      await reportComment(env, await ipHash(req, env), id, parseInt(comment, 10) || 0);
+      return json({ ok: true });
+    }
+  }
   if (action === 'rate' && req.method === 'POST') return json(await rate(env, await ipHash(req, env), id, await readJson(req)));
   if (action === 'report' && req.method === 'POST') {
     await limit(env, `report:${id}`, await ipHash(req, env), 1);
@@ -429,9 +498,9 @@ async function route(req, env) {
 }
 
 export default {
-  async fetch(req, env) {
+  async fetch(req, env, ctx) {
     try {
-      return await route(req, env);
+      return await route(req, env, ctx);
     } catch (e) {
       if (e instanceof HttpError) return json({ error: e.message }, e.status);
       console.error(e);

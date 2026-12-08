@@ -28,15 +28,31 @@ async function item(p) {
         el('button', { type: 'button', onclick: () => confirm(`Delete "${p.title}" for good?`) && act(p.id, 'DELETE') }, 'Delete'))));
 }
 
+function commentItem(c) {
+  return el('li', {},
+    el('div', { className: 'label' },
+      el('h2', {}, c.title),
+      el('p', { className: 'by' }, `${c.name}, ${new Date(c.created_at).toLocaleString()}${c.status === 'hidden' ? ' (hidden)' : ''}`),
+      el('p', { className: 'desc' }, c.body),
+      c.reports ? el('p', { className: 'error' }, `Reported ${c.reports} time(s)`) : null,
+      el('div', { className: 'actions' },
+        c.status === 'hidden' || c.reports ? el('button', { type: 'button', className: 'primary', onclick: () => act(`comments/${c.id}/show`, 'POST') }, c.status === 'hidden' ? 'Show it' : 'Keep it') : null,
+        c.status !== 'hidden' ? el('button', { type: 'button', onclick: () => act(`comments/${c.id}/hide`, 'POST') }, 'Hide') : null,
+        el('button', { type: 'button', onclick: () => confirm('Delete this comment for good?') && act(`comments/${c.id}`, 'DELETE') }, 'Delete'),
+        el('a', { href: `./#p=${c.project_id}`, target: '_blank' }, 'View project'))));
+}
+
 async function load() {
   $('#message').textContent = 'Loading';
+  const showing = tab;
   try {
-    const data = await api(`/api/admin?status=${tab}`, { headers: auth() });
+    const data = await api(showing === 'comments' ? '/api/admin/comments' : `/api/admin?status=${showing}`, { headers: auth() });
     $('#login').hidden = true;
     $('#panel').hidden = false;
     watchVisitors();
-    $('#list').replaceChildren(...(await Promise.all(data.projects.map(item))));
-    $('#message').textContent = data.projects.length ? `${data.projects.length} here` : 'Nothing here.';
+    const rows = showing === 'comments' ? data.comments.map(commentItem) : await Promise.all(data.projects.map(item));
+    $('#list').replaceChildren(...rows);
+    $('#message').textContent = rows.length ? `${rows.length} here` : 'Nothing here.';
   } catch (e) {
     $('#message').textContent = e.message;
     $('#login').hidden = false;
