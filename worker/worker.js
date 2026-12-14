@@ -251,6 +251,7 @@ async function image(req, env, id) {
   });
 }
 
+const SITES = { showcase: 'AI Showcase', dirtroad: 'Dirt Road Drive' };
 const VISIT_GAP = 30 * 60_000;
 const BOTS = /bot|crawl|spider|preview|facebookexternalhit|headless|lighthouse/i;
 
@@ -259,46 +260,51 @@ const BOTS = /bot|crawl|spider|preview|facebookexternalhit|headless|lighthouse/i
 async function recordVisit(req, env, body) {
   const raw = typeof body.visitor === 'string' && /^[A-Za-z0-9-]{16,64}$/.test(body.visitor) ? body.visitor : null;
   if (!raw || BOTS.test(req.headers.get('User-Agent') || '')) return;
-  const id = await sha(env.SALT + 'visit:' + raw);
+  const site = Object.hasOwn(SITES, body.site) ? body.site : 'showcase';
+  const tag = site === 'showcase' ? 'visit' : `visit:${site}`;
+  const id = await sha(env.SALT + tag + ':' + raw);
   const now = Date.now();
   const known = await env.DB.prepare('SELECT last_at FROM visitors WHERE id=?').bind(id).first();
   if (known && now - known.last_at < VISIT_GAP) {
     await env.DB.prepare('UPDATE visitors SET last_at=? WHERE id=?').bind(now, id).run();
     return;
   }
-  try { await limit(env, 'visit', await ipHash(req, env), 60); } catch (e) { if (e instanceof HttpError) return; throw e; }
+  try { await limit(env, tag, await ipHash(req, env), 60); } catch (e) { if (e instanceof HttpError) return; throw e; }
   const source = typeof body.source === 'string' && /^[a-z0-9.-]{1,80}$/i.test(body.source) ? body.source.toLowerCase() : '';
   await env.DB.batch([
     env.DB.prepare('INSERT INTO visitors VALUES (?1,?2,?2) ON CONFLICT(id) DO UPDATE SET last_at=?2').bind(id, now),
-    env.DB.prepare('INSERT INTO visits (visitor,at,is_new,source) VALUES (?,?,?,?)').bind(id, now, known ? 0 : 1, source),
+    env.DB.prepare('INSERT INTO visits (visitor,at,is_new,source,site) VALUES (?,?,?,?,?)').bind(id, now, known ? 0 : 1, source, site),
   ]);
 }
 
 // Cheap check the owner page repeats: what has arrived since visit number `after`?
-async function pulse(env, after) {
-  const row = await env.DB.prepare('SELECT COUNT(*) AS visits, COALESCE(SUM(is_new),0) AS fresh, MAX(n) AS latest FROM visits WHERE n>?').bind(after).first();
+async function pulse(env, after, only) {
+  const site = Object.hasOwn(SITES, only) ? only : '';
+  const row = await env.DB.prepare("SELECT COUNT(*) AS visits, COALESCE(SUM(is_new),0) AS fresh, MAX(n) AS latest FROM visits WHERE n>?1 AND (?2='' OR site=?2)").bind(after, site).first();
   return { visits: row.visits, fresh: row.fresh, latest: row.latest ?? after };
 }
 
 // `tz` is the browser's getTimezoneOffset(), so days start at the owner's midnight.
-async function stats(env, tz) {
+async function stats(env, tz, only) {
+  const site = Object.hasOwn(SITES, only) ? only : '';
   const shift = Math.min(Math.max(parseInt(tz, 10) || 0, -900), 900) * 60_000;
   const today = Math.floor((Date.now() - shift) / DAY) * DAY + shift;
   const first = today - 13 * DAY;
   const q = (sql, ...args) => env.DB.prepare(sql).bind(...args);
-  const span = (since) => q('SELECT COUNT(*) AS visits, COUNT(DISTINCT visitor) AS visitors FROM visits WHERE at>=?', since);
+  const span = (since) => q("SELECT COUNT(*) AS visits, COUNT(DISTINCT visitor) AS visitors FROM visits WHERE at>=?1 AND (?2='' OR site=?2)", since, site);
   const [day, week, month, all, daily, sources, recent, gallery] = (await env.DB.batch([
     span(today), span(today - 6 * DAY), span(today - 29 * DAY), span(0),
-    q('SELECT CAST((at-?1)/86400000 AS INTEGER) AS day, COUNT(*) AS visits, SUM(is_new) AS fresh FROM visits WHERE at>=?1 GROUP BY day', first),
-    q('SELECT source AS name, COUNT(*) AS n FROM visits WHERE at>=? GROUP BY source ORDER BY n DESC LIMIT 8', today - 29 * DAY),
-    q('SELECT at, is_new, source FROM visits ORDER BY n DESC LIMIT 10'),
+    q("SELECT CAST((at-?1)/86400000 AS INTEGER) AS day, COUNT(*) AS visits, SUM(is_new) AS fresh FROM visits WHERE at>=?1 AND (?2='' OR site=?2) GROUP BY day", first, site),
+    q("SELECT source AS name, COUNT(*) AS n FROM visits WHERE at>=?1 AND (?2='' OR site=?2) GROUP BY source ORDER BY n DESC LIMIT 8", today - 29 * DAY, site),
+    q("SELECT at, is_new, source, site FROM visits WHERE ?1='' OR site=?1 ORDER BY n DESC LIMIT 10", site),
     q("SELECT (SELECT COUNT(*) FROM projects WHERE status='approved') AS live, (SELECT COUNT(*) FROM projects WHERE status='pending') AS waiting, (SELECT COUNT(*) FROM ratings) AS ratings"),
   ])).map((r) => r.results);
   const byDay = new Map(daily.map((d) => [d.day, d]));
   return {
     today: day[0], week: week[0], month: month[0], all: all[0],
     days: Array.from({ length: 14 }, (_, i) => ({ at: first + i * DAY, visits: byDay.get(i)?.visits || 0, fresh: byDay.get(i)?.fresh || 0 })),
-    sources, recent, gallery: gallery[0],
+    sources, gallery: gallery[0], sites: SITES,
+    recent: recent.map((v) => ({ ...v, site_name: SITES[v.site] || v.site })),
   };
 }
 
@@ -314,7 +320,7 @@ async function admin(req, env, parts) {
   }
   if (req.method === 'GET' && parts.length === 1 && (parts[0] === 'stats' || parts[0] === 'pulse')) {
     const p = new URL(req.url).searchParams;
-    return json(parts[0] === 'stats' ? await stats(env, p.get('tz')) : await pulse(env, Math.max(parseInt(p.get('after'), 10) || 0, 0)));
+    return json(parts[0] === 'stats' ? await stats(env, p.get('tz'), p.get('site')) : await pulse(env, Math.max(parseInt(p.get('after'), 10) || 0, 0), p.get('site')));
   }
   // The owner can add projects without the public daily limit.
   if (req.method === 'POST' && parts.length === 1 && parts[0] === 'add') {

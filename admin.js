@@ -67,6 +67,8 @@ let checking = false;
 let audio = null;
 let soundOn = false;
 try {
+  $('#site').value = localStorage.getItem('visitSite') || '';
+  if ($('#site').selectedIndex < 0) $('#site').value = '';
   soundOn = localStorage.getItem('visitSound') === 'on';
   $('#soundWhen').value = localStorage.getItem('visitSoundWhen') === 'new' ? 'new' : 'all';
 } catch {}
@@ -107,7 +109,7 @@ function chime(fresh) {
 const when = (at) => new Date(at).toLocaleString([], { month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit' });
 
 async function loadStats() {
-  const s = await api(`/api/admin/stats?tz=${new Date().getTimezoneOffset()}`, { headers: auth() });
+  const s = await api(`/api/admin/stats?tz=${new Date().getTimezoneOffset()}&site=${$('#site').value}`, { headers: auth() });
   $('#tiles').replaceChildren(...[['Today', s.today], ['Last 7 days', s.week], ['Last 30 days', s.month], ['All time', s.all]].map(([name, v]) =>
     el('div', {}, el('dt', {}, name), el('dd', {}, String(v.visitors)), el('dd', { className: 'hint' }, `${v.visitors === 1 ? 'visitor' : 'visitors'}, ${v.visits} ${v.visits === 1 ? 'visit' : 'visits'}`))));
   const top = Math.max(1, ...s.days.map((d) => d.visits));
@@ -120,7 +122,7 @@ async function loadStats() {
       el('span', {}, d.visits ? String(d.visits) : ''), el('b', {}, bar), el('small', {}, String(new Date(d.at + 12 * 3600_000).getDate())));
   }));
   $('#recent').replaceChildren(...(s.recent.length ? s.recent.map((v) =>
-    el('li', {}, el('span', {}, when(v.at)), el('span', { className: 'hint' }, `${v.is_new ? 'First time' : 'Returning'}${v.source ? `, from ${v.source}` : ''}`)))
+    el('li', {}, el('span', {}, when(v.at)), el('span', { className: 'hint' }, `${v.site_name}, ${v.is_new ? 'first time' : 'returning'}${v.source ? `, from ${v.source}` : ''}`)))
     : [el('li', { className: 'hint' }, 'No visits counted yet.')]));
   $('#sources').replaceChildren(...(s.sources.length ? s.sources.map((x) =>
     el('li', {}, el('span', {}, x.name || 'Direct or unknown'), el('span', { className: 'hint' }, String(x.n))))
@@ -132,7 +134,9 @@ async function checkVisitors() {
   if (checking) return;
   checking = true;
   try {
-    const p = await api(`/api/admin/pulse?after=${seen ?? 0}`, { headers: auth() });
+    const site = $('#site').value;
+    const p = await api(`/api/admin/pulse?after=${seen ?? 0}&site=${site}`, { headers: auth() });
+    if (site !== $('#site').value) return; // the choice changed while waiting
     const first = seen === null;
     seen = p.latest;
     if (!first && p.visits) {
@@ -162,6 +166,8 @@ $('#sound').addEventListener('click', async () => {
 });
 $('#testSound').addEventListener('click', async () => { await unlockAudio(); chime(true); });
 $('#soundWhen').addEventListener('change', (e) => remember('visitSoundWhen', e.target.value));
+// Switching sites starts counting afresh, so older visits do not chime.
+$('#site').addEventListener('change', (e) => { remember('visitSite', e.target.value); seen = null; checkVisitors(); loadStats().catch(() => {}); });
 for (const type of ['pointerdown', 'keydown']) {
   document.addEventListener(type, () => { if (soundOn && audio?.state !== 'running') unlockAudio(); });
 }

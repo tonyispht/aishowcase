@@ -22,4 +22,6 @@ Comments appear immediately. Links are refused, each network can post 20 a day, 
 
 ## Visitor stats and sound
 
+The same counter also serves other games: each sends its `site` name to `/api/visit`, and the owner page can show all sites or one. To add one, add it to `SITES` in `worker/worker.js` and to the list in `admin.html`.
+
 The gallery counts a visit when a browser opens it after at least 30 minutes away. Only a salted hash of a random browser ID and the referring site's name are stored. The owner page shows the totals and can chime on new visits while it is open.
