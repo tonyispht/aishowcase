@@ -251,7 +251,7 @@ async function image(req, env, id) {
   });
 }
 
-const SITES = { showcase: 'AI Showcase', dirtroad: 'Dirt Road Drive' };
+const SITES = { showcase: 'AI Showcase', dirtroad: 'Dirt Road Drive', appalachian: 'Appalachian Trail' };
 const VISIT_GAP = 30 * 60_000;
 const BOTS = /bot|crawl|spider|preview|facebookexternalhit|headless|lighthouse/i;
 
