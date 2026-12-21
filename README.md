@@ -25,3 +25,7 @@ Comments appear immediately. Links are refused, each network can post 20 a day, 
 The same counter also serves other games: each sends its `site` name to `/api/visit`, and the owner page can show all sites or one. To add one, add it to `SITES` in `worker/worker.js` and to the list in `admin.html`.
 
 The gallery counts a visit when a browser opens it after at least 30 minutes away. Only a salted hash of a random browser ID and the referring site's name are stored. The owner page shows the totals and can chime on new visits while it is open.
+
+## Game play stats (Appalachian Trail dashboard)
+
+Games listed in `GAME_SITES` (`worker/worker.js`) send a ping every 30 seconds (`/api/ping`, "players online" = pinged in the last 2 minutes) and a few named events (`/api/event`). The owner reads them from `/api/admin/dashboard` (admin key required); the Appalachian Trail game shows them in its owner dashboard. The tables `gp_sessions` and `gp_events` create themselves on first use. Only a salted hash of a random browser ID is stored, with no IP address.

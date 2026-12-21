@@ -32,3 +32,9 @@ CREATE TABLE IF NOT EXISTS comments (
   status TEXT NOT NULL DEFAULT 'visible', reports INTEGER NOT NULL DEFAULT 0, ip_hash TEXT NOT NULL, created_at INTEGER NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_comments ON comments(project_id, status, id);
+-- Game play stats (the worker creates these itself on first use; kept here for reference)
+CREATE TABLE IF NOT EXISTS gp_sessions (sid TEXT PRIMARY KEY, site TEXT NOT NULL, vid TEXT NOT NULL, first_at INTEGER NOT NULL, last_at INTEGER NOT NULL, device TEXT NOT NULL DEFAULT '', q TEXT NOT NULL DEFAULT '', mode TEXT NOT NULL DEFAULT '', mile REAL NOT NULL DEFAULT 0, pings INTEGER NOT NULL DEFAULT 1);
+CREATE INDEX IF NOT EXISTS idx_gp_sessions_last ON gp_sessions(site, last_at);
+CREATE INDEX IF NOT EXISTS idx_gp_sessions_first ON gp_sessions(site, first_at);
+CREATE TABLE IF NOT EXISTS gp_events (n INTEGER PRIMARY KEY AUTOINCREMENT, site TEXT NOT NULL, at INTEGER NOT NULL, sid TEXT NOT NULL, kind TEXT NOT NULL, data TEXT NOT NULL DEFAULT '{}');
+CREATE INDEX IF NOT EXISTS idx_gp_events ON gp_events(site, kind, at);

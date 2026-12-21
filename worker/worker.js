@@ -1,4 +1,4 @@
-// AI Showcase: API + MCP connector. Bindings: DB (D1), ADMIN_KEY, SALT, SITE_URL.
+// AI Showcase: API + MCP connector (+ game visit counter and play-stats dashboard). Bindings: DB (D1), ADMIN_KEY, SALT, SITE_URL.
 const CATEGORIES = ['Game', 'App', 'Website', 'Art', 'Music', 'Video', 'Writing', 'Tool', 'Other'];
 const MAX_IMAGE = 1_500_000;
 const MAX_BODY = 2_300_000;
@@ -281,7 +281,11 @@ async function recordVisit(req, env, body) {
 async function pulse(env, after, only) {
   const site = Object.hasOwn(SITES, only) ? only : '';
   const row = await env.DB.prepare("SELECT COUNT(*) AS visits, COALESCE(SUM(is_new),0) AS fresh, MAX(n) AS latest FROM visits WHERE n>?1 AND (?2='' OR site=?2)").bind(after, site).first();
-  return { visits: row.visits, fresh: row.fresh, latest: row.latest ?? after };
+  let online = 0;
+  if (GAME_SITES.has(site)) {
+    try { await ensureStats(env); online = (await env.DB.prepare('SELECT COUNT(*) AS n FROM gp_sessions WHERE site=? AND last_at>?').bind(site, Date.now() - ONLINE_MS).first()).n; } catch {}
+  }
+  return { visits: row.visits, fresh: row.fresh, latest: row.latest ?? after, online };
 }
 
 // `tz` is the browser's getTimezoneOffset(), so days start at the owner's midnight.
@@ -308,6 +312,127 @@ async function stats(env, tz, only) {
   };
 }
 
+// ---------- game play stats (owner dashboard) ----------
+// Games send a small ping every ~30 s while open (/api/ping) and a few named events (/api/event).
+// Only a salted hash of a random browser ID is kept: no IP address, no name, no location.
+const GAME_SITES = new Set(['appalachian']);
+const ONLINE_MS = 2 * 60_000;
+const EVENT_KINDS = new Set(['start', 'resume', 'char', 'preset', 'finish', 'hospital', 'fall', 'lowfps']);
+const pick = (v, list) => (list.includes(v) ? v : '');
+let statsReady = null;
+// The tables create themselves the first time they are needed, so no SQL has to be run by hand.
+function ensureStats(env) {
+  if (!statsReady) {
+    statsReady = env.DB.batch([
+      env.DB.prepare("CREATE TABLE IF NOT EXISTS gp_sessions (sid TEXT PRIMARY KEY, site TEXT NOT NULL, vid TEXT NOT NULL, first_at INTEGER NOT NULL, last_at INTEGER NOT NULL, device TEXT NOT NULL DEFAULT '', q TEXT NOT NULL DEFAULT '', mode TEXT NOT NULL DEFAULT '', mile REAL NOT NULL DEFAULT 0, pings INTEGER NOT NULL DEFAULT 1)"),
+      env.DB.prepare('CREATE INDEX IF NOT EXISTS idx_gp_sessions_last ON gp_sessions(site, last_at)'),
+      env.DB.prepare('CREATE INDEX IF NOT EXISTS idx_gp_sessions_first ON gp_sessions(site, first_at)'),
+      env.DB.prepare("CREATE TABLE IF NOT EXISTS gp_events (n INTEGER PRIMARY KEY AUTOINCREMENT, site TEXT NOT NULL, at INTEGER NOT NULL, sid TEXT NOT NULL, kind TEXT NOT NULL, data TEXT NOT NULL DEFAULT '{}')"),
+      env.DB.prepare('CREATE INDEX IF NOT EXISTS idx_gp_events ON gp_events(site, kind, at)'),
+    ]).catch((e) => { statsReady = null; throw e; });
+  }
+  return statsReady;
+}
+
+async function recordPing(req, env, b) {
+  const site = GAME_SITES.has(b.site) ? b.site : '';
+  const sid = typeof b.sid === 'string' && /^[A-Za-z0-9-]{16,64}$/.test(b.sid) ? b.sid : '';
+  const raw = typeof b.visitor === 'string' && /^[A-Za-z0-9-]{16,64}$/.test(b.visitor) ? b.visitor : '';
+  if (!site || !sid || !raw || BOTS.test(req.headers.get('User-Agent') || '')) return;
+  await ensureStats(env);
+  const now = Date.now();
+  const known = await env.DB.prepare('SELECT 1 AS x FROM gp_sessions WHERE sid=?').bind(sid).first();
+  if (!known) { try { await limit(env, 'gp:new', await ipHash(req, env), 60); } catch (e) { if (e instanceof HttpError) return; throw e; } }
+  const vid = await sha(env.SALT + 'gp:' + site + ':' + raw);
+  const device = pick(b.device, ['phone', 'tablet', 'desktop']), q = pick(b.q, ['low', 'med', 'high', 'ultra']), mode = pick(b.mode, ['peaceful', 'challenge']);
+  const mile = Math.min(Math.max(Number(b.mile) || 0, 0), 2200);
+  await env.DB.prepare(
+    'INSERT INTO gp_sessions (sid,site,vid,first_at,last_at,device,q,mode,mile) VALUES (?1,?2,?3,?4,?4,?5,?6,?7,?8) ' +
+    'ON CONFLICT(sid) DO UPDATE SET last_at=?4, q=?6, mode=?7, mile=MAX(mile,?8), pings=pings+1 WHERE ?4-last_at>=5000'
+  ).bind(sid, site, vid, now, device, q, mode, mile).run();
+}
+
+// Keeps a handful of short, plain fields so nothing odd can be stored.
+function cleanData(d) {
+  const out = {};
+  if (!d || typeof d !== 'object' || Array.isArray(d)) return out;
+  for (const [k, v] of Object.entries(d).slice(0, 14)) {
+    if (!/^[a-z][A-Za-z0-9_]{0,15}$/.test(k)) continue;
+    if (typeof v === 'number' && Number.isFinite(v)) out[k] = Math.round(v * 100) / 100;
+    else if (typeof v === 'boolean') out[k] = v;
+    else if (typeof v === 'string') out[k] = v.replace(/[^\w .:/+'-]/g, '').slice(0, 40);
+  }
+  return out;
+}
+
+async function recordEvent(req, env, b) {
+  const site = GAME_SITES.has(b.site) ? b.site : '';
+  const sid = typeof b.sid === 'string' && /^[A-Za-z0-9-]{16,64}$/.test(b.sid) ? b.sid : '';
+  if (!site || !sid || !EVENT_KINDS.has(b.kind) || BOTS.test(req.headers.get('User-Agent') || '')) return;
+  await ensureStats(env);
+  if (!(await env.DB.prepare('SELECT 1 AS x FROM gp_sessions WHERE sid=? AND site=?').bind(sid, site).first())) return;   // events only count after a ping
+  try { await limit(env, 'gp:ev', await ipHash(req, env), 400); } catch (e) { if (e instanceof HttpError) return; throw e; }
+  const data = JSON.stringify(cleanData(b.data)).slice(0, 500);
+  await env.DB.prepare('INSERT INTO gp_events (site,at,sid,kind,data) VALUES (?,?,?,?,?)').bind(site, Date.now(), sid, b.kind, data).run();
+}
+
+async function dashboard(env, tz, only) {
+  const site = GAME_SITES.has(only) ? only : 'appalachian';
+  await ensureStats(env);
+  const now = Date.now();
+  const shift = Math.min(Math.max(parseInt(tz, 10) || 0, -900), 900) * 60_000;
+  const today = Math.floor((now - shift) / DAY) * DAY + shift;
+  const first = today - 13 * DAY, week = today - 6 * DAY, month = today - 29 * DAY;
+  const q = (sql, ...args) => env.DB.prepare(sql).bind(...args);
+  const span = (since) => q('SELECT COUNT(*) AS sessions, COUNT(DISTINCT vid) AS players, COALESCE(AVG(CASE WHEN last_at>first_at THEN last_at-first_at END),0) AS avg_ms, COALESCE(MAX(last_at-first_at),0) AS max_ms FROM gp_sessions WHERE site=?1 AND first_at>=?2', site, since);
+  const [onlineRows, tDay, tWeek, tMonth, tAll, todaySessions, daily, evDaily, evKinds, progress, devices, qualities, modes, recent, chars, starts, visits] = await Promise.all([
+    q('SELECT sid, device, q, mode, mile, first_at, last_at FROM gp_sessions WHERE site=?1 AND last_at>?2 ORDER BY first_at DESC LIMIT 60', site, now - ONLINE_MS).all(),
+    span(today).first(), span(week).first(), span(month).first(), span(0).first(),
+    q('SELECT first_at, last_at FROM gp_sessions WHERE site=?1 AND last_at>=?2 LIMIT 6000', site, today).all(),
+    q('SELECT CAST((first_at-?2)/86400000 AS INTEGER) AS d, COUNT(*) AS sessions, COUNT(DISTINCT vid) AS players FROM gp_sessions WHERE site=?1 AND first_at>=?2 GROUP BY d', site, first).all(),
+    q('SELECT kind, CAST((at-?2)/86400000 AS INTEGER) AS d, COUNT(*) AS n FROM gp_events WHERE site=?1 AND at>=?2 GROUP BY kind, d', site, first).all(),
+    q('SELECT kind, COUNT(*) AS total, COALESCE(SUM(at>=?2),0) AS today, COALESCE(SUM(at>=?3),0) AS week, COALESCE(SUM(at>=?4),0) AS month FROM gp_events WHERE site=?1 GROUP BY kind', site, today, week, month).all(),
+    q('SELECT CAST(mile/100 AS INTEGER) AS b, COUNT(*) AS n FROM gp_sessions WHERE site=?1 AND mile>0.5 GROUP BY b', site).all(),
+    q("SELECT device AS name, COUNT(*) AS n FROM gp_sessions WHERE site=?1 AND first_at>=?2 AND device<>'' GROUP BY device ORDER BY n DESC", site, month).all(),
+    q("SELECT q AS name, COUNT(*) AS n FROM gp_sessions WHERE site=?1 AND first_at>=?2 AND q<>'' GROUP BY q ORDER BY n DESC", site, month).all(),
+    q("SELECT mode AS name, COUNT(*) AS n FROM gp_sessions WHERE site=?1 AND first_at>=?2 AND mode<>'' GROUP BY mode ORDER BY n DESC", site, month).all(),
+    q('SELECT at, kind, data FROM gp_events WHERE site=?1 ORDER BY n DESC LIMIT 30', site).all(),
+    q("SELECT data FROM gp_events WHERE site=?1 AND kind='char' AND at>=?2 ORDER BY n DESC LIMIT 1500", site, month).all(),
+    q("SELECT data FROM gp_events WHERE site=?1 AND kind='start' AND at>=?2 ORDER BY n DESC LIMIT 1500", site, month).all(),
+    stats(env, tz, site),
+  ]);
+  // people on at the same moment, in 10-minute steps since the owner's midnight
+  const STEP = 10 * 60_000, buckets = Math.max(1, Math.ceil((now - today) / STEP));
+  const series = new Array(buckets).fill(0);
+  for (const s of todaySessions.results) {
+    const a = Math.max(0, Math.floor((s.first_at - today) / STEP)), z = Math.min(buckets - 1, Math.floor((s.last_at + 60_000 - today) / STEP));
+    for (let i = a; i <= z; i++) series[i]++;
+  }
+  const count = (rows, key) => {
+    const m = new Map();
+    for (const r of rows) { let d; try { d = JSON.parse(r.data); } catch { continue; } const v = d[key]; if (v === undefined || v === '') continue; m.set(String(v), (m.get(String(v)) || 0) + 1); }
+    return [...m].map(([name, n]) => ({ name, n })).sort((x, y) => y.n - x.n).slice(0, 8);
+  };
+  const kinds = Object.fromEntries(evKinds.results.map((k) => [k.kind, k]));
+  const evByDay = {};
+  for (const e of evDaily.results) (evByDay[e.kind] ||= {})[e.d] = e.n;
+  const byDay = new Map(daily.results.map((d) => [d.d, d]));
+  const days = Array.from({ length: 14 }, (_, i) => ({
+    at: first + i * DAY, sessions: byDay.get(i)?.sessions || 0, players: byDay.get(i)?.players || 0,
+    chars: evByDay.char?.[i] || 0, starts: evByDay.start?.[i] || 0, finished: evByDay.finish?.[i] || 0,
+  }));
+  const buckets100 = Array.from({ length: 22 }, (_, i) => ({ from: i * 100, n: progress.results.find((p) => p.b === i)?.n || 0 }));
+  return {
+    now, today: today, online: onlineRows.results.map((s) => ({ ...s, mins: Math.max(0, Math.round((now - s.first_at) / 60_000)) })),
+    peak: Math.max(0, ...series), series, step: STEP,
+    spans: { today: tDay, week: tWeek, month: tMonth, all: tAll }, kinds, days, progress: buckets100,
+    devices: devices.results, quality: qualities.results, modes: modes.results,
+    chars: { total: kinds.char?.total || 0, sex: count(chars.results, 'sex'), age: count(chars.results, 'age'), size: count(chars.results, 'size'), hair: count(chars.results, 'hair'), beard: count(chars.results, 'beard'), top: count(chars.results, 'top'), hat: count(chars.results, 'hat') },
+    starts: { mode: count(starts.results, 'mode'), type: count(starts.results, 'type'), route: count(starts.results, 'route'), preset: count(starts.results, 'preset'), dog: count(starts.results, 'dog') },
+    recent: recent.results, visits,
+  };
+}
+
 async function admin(req, env, parts) {
   const ip = await ipHash(req, env);
   if (!(await isAdmin(req, env))) {
@@ -317,6 +442,10 @@ async function admin(req, env, parts) {
   if (req.method === 'POST' && parts.length === 1 && parts[0] === 'test-alert') {
     if (!(await alertOwner(env, 'Test alert. New submissions will show up like this.'))) throw new HttpError(502, 'The alert could not be sent. Try again in a few minutes.');
     return json({ ok: true });
+  }
+  if (req.method === 'GET' && parts.length === 1 && parts[0] === 'dashboard') {
+    const p = new URL(req.url).searchParams;
+    return json(await dashboard(env, p.get('tz'), p.get('site')));
   }
   if (req.method === 'GET' && parts.length === 1 && (parts[0] === 'stats' || parts[0] === 'pulse')) {
     const p = new URL(req.url).searchParams;
@@ -461,6 +590,11 @@ async function route(req, env, ctx) {
   if (area === 'admin') return admin(req, env, parts.slice(2));
   if (area === 'visit' && req.method === 'POST') {
     await recordVisit(req, env, await readJson(req));
+    return json({ ok: true });
+  }
+  if ((area === 'ping' || area === 'event') && req.method === 'POST') {
+    const body = await readJson(req);
+    if (area === 'ping') await recordPing(req, env, body); else await recordEvent(req, env, body);
     return json({ ok: true });
   }
   if (area === 'facets' && req.method === 'GET') {
