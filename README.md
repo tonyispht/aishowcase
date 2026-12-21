@@ -29,3 +29,6 @@ The gallery counts a visit when a browser opens it after at least 30 minutes awa
 ## Game play stats (Appalachian Trail dashboard)
 
 Games listed in `GAME_SITES` (`worker/worker.js`) send a ping every 30 seconds (`/api/ping`, "players online" = pinged in the last 2 minutes) and a few named events (`/api/event`). The owner reads them from `/api/admin/dashboard` (admin key required); the Appalachian Trail game shows them in its owner dashboard. The tables `gp_sessions` and `gp_events` create themselves on first use. Only a salted hash of a random browser ID is stored, with no IP address.
+
+### Leaderboard
+`POST /api/board` (a game posts a character's name, mile and counters), `GET /api/board?tab=furthest|fastest|falls&mode=&me=` (public), `GET /api/admin/board` and `POST /api/admin/board/remove` (owner). The `gp_board` table creates itself. Names are filtered, rows are capped at five per browser, and a player can hide all of their rows.

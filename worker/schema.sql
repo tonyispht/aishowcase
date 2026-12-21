@@ -38,3 +38,6 @@ CREATE INDEX IF NOT EXISTS idx_gp_sessions_last ON gp_sessions(site, last_at);
 CREATE INDEX IF NOT EXISTS idx_gp_sessions_first ON gp_sessions(site, first_at);
 CREATE TABLE IF NOT EXISTS gp_events (n INTEGER PRIMARY KEY AUTOINCREMENT, site TEXT NOT NULL, at INTEGER NOT NULL, sid TEXT NOT NULL, kind TEXT NOT NULL, data TEXT NOT NULL DEFAULT '{}');
 CREATE INDEX IF NOT EXISTS idx_gp_events ON gp_events(site, kind, at);
+
+-- Leaderboard (created automatically by the worker on first use)
+CREATE TABLE IF NOT EXISTS gp_board (cid TEXT PRIMARY KEY, site TEXT NOT NULL, vid TEXT NOT NULL, name TEXT NOT NULL, mile REAL NOT NULL DEFAULT 0, days INTEGER NOT NULL DEFAULT 0, hrs REAL NOT NULL DEFAULT 0, mode TEXT NOT NULL DEFAULT '', route TEXT NOT NULL DEFAULT '', type TEXT NOT NULL DEFAULT '', finished INTEGER NOT NULL DEFAULT 0, stats TEXT NOT NULL DEFAULT '{}', hidden INTEGER NOT NULL DEFAULT 0, removed INTEGER NOT NULL DEFAULT 0, first_at INTEGER NOT NULL, updated_at INTEGER NOT NULL);

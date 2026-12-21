@@ -433,6 +433,128 @@ async function dashboard(env, tz, only) {
   };
 }
 
+// ---------- leaderboard (public) ----------
+// Every hiker who has walked a little is listed automatically, one row per character.
+// Only a name, trail progress and play counters are stored. A player can hide their rows; the owner can remove any row.
+let boardReady = null;
+function ensureBoard(env) {
+  if (!boardReady) {
+    boardReady = env.DB.batch([
+      env.DB.prepare("CREATE TABLE IF NOT EXISTS gp_board (cid TEXT PRIMARY KEY, site TEXT NOT NULL, vid TEXT NOT NULL, name TEXT NOT NULL, mile REAL NOT NULL DEFAULT 0, days INTEGER NOT NULL DEFAULT 0, hrs REAL NOT NULL DEFAULT 0, mode TEXT NOT NULL DEFAULT '', route TEXT NOT NULL DEFAULT '', type TEXT NOT NULL DEFAULT '', finished INTEGER NOT NULL DEFAULT 0, stats TEXT NOT NULL DEFAULT '{}', hidden INTEGER NOT NULL DEFAULT 0, removed INTEGER NOT NULL DEFAULT 0, first_at INTEGER NOT NULL, updated_at INTEGER NOT NULL)"),
+      env.DB.prepare('CREATE INDEX IF NOT EXISTS idx_gp_board_mile ON gp_board(site, removed, hidden, mile)'),
+      env.DB.prepare('CREATE INDEX IF NOT EXISTS idx_gp_board_vid ON gp_board(site, vid)'),
+    ]).catch((e) => { boardReady = null; throw e; });
+  }
+  return boardReady;
+}
+
+// Blocks rude names. Letters are lower-cased, look-alike digits and symbols are mapped back, and repeats are squeezed
+// before checking, so "f.u.c.k" and "sh1t" are caught. A blocked name becomes "Anonymous Hiker".
+const BAD_STRONG = ['fuck', 'shit', 'nigg', 'nigr', 'bitch', 'whore', 'asshole', 'bastard', 'retard', 'pussy', 'hitler', 'faggot', 'motherf'];   // blocked anywhere inside a name
+const BAD_WORD = ['cum', 'cunt', 'anal', 'kill', 'tits', 'coon', 'fag', 'boob', 'boobs', 'rape', 'rapist', 'dick', 'cock', 'spic', 'penis', 'vagina', 'porn', 'pedo', 'paedo', 'kike', 'chink', 'twat', 'wank', 'dildo', 'kkk', 'jihad', 'suicide', 'molest', 'tranny', 'nazi', 'slut', 'sex', 'sexy', 'nsfw', 'ass', 'arse', 'piss'];   // blocked only as a whole word, so Cumberland and Killington are fine
+function rudeName(name) {
+  const map = { '0': 'o', '1': 'i', '3': 'e', '4': 'a', '5': 's', '7': 't', '8': 'b', '@': 'a', '$': 's', '!': 'i', '|': 'i', '+': 't' };
+  const fold = (t) => [...t.toLowerCase()].map((c) => map[c] || c).join('').replace(/[^a-z]/g, '');
+  const squeeze = (t) => t.replace(/(.)\1+/g, '$1');
+  const toks = name.split(/\s+/).map(fold).filter(Boolean), whole = toks.join('');
+  const strong = (t) => BAD_STRONG.some((w) => t.includes(w) || squeeze(t).includes(squeeze(w)));
+  const weak = (t) => BAD_WORD.some((w) => t === w || squeeze(t) === squeeze(w) || t === w + 's');
+  return strong(whole) || toks.some((t) => strong(t) || weak(t)) || /https?:|www\.|\.com|\.net|@\w+\.\w+/i.test(name) || /\d{6,}/.test(name.replace(/[\s.-]/g, ''));
+}
+function cleanName(raw) {
+  let n = String(raw || '').normalize('NFKC').replace(/[^\p{L}\p{N} .'_-]/gu, '').replace(/\s+/g, ' ').trim().slice(0, 20).trim();
+  if (n.length < 1 || rudeName(n)) n = 'Anonymous Hiker';
+  return n;
+}
+const STAT_KEYS = ['hiked', 'up', 'down', 'nights', 'meals', 'shelters', 'falls', 'hospital', 'drinks', 'noRush', 'privies', 'catholes', 'offMi', 'yellow', 'aqua', 'walkH'];
+function cleanStats(s) {
+  const out = {};
+  if (!s || typeof s !== 'object') return out;
+  for (const k of STAT_KEYS) { const v = Number(s[k]); if (Number.isFinite(v)) out[k] = Math.round(Math.min(Math.max(v, 0), 1e6) * 10) / 10; }
+  return out;
+}
+
+async function submitBoard(req, env, b) {
+  const site = GAME_SITES.has(b.site) ? b.site : '';
+  const raw = typeof b.visitor === 'string' && /^[A-Za-z0-9-]{16,64}$/.test(b.visitor) ? b.visitor : '';
+  const cid = typeof b.cid === 'string' && /^[A-Za-z0-9-]{12,64}$/.test(b.cid) ? b.cid : '';
+  if (!site || !raw || !cid || BOTS.test(req.headers.get('User-Agent') || '')) return { ok: true };
+  await ensureBoard(env);
+  try { await limit(env, 'gp:board', await ipHash(req, env), 600); } catch (e) { if (e instanceof HttpError) return { ok: true }; throw e; }
+  const now = Date.now(), vid = await sha(env.SALT + 'gp:' + site + ':' + raw);
+  if (b.hide === true || b.hide === false) {                      // the player's own "hide me" switch covers all of their characters
+    await env.DB.prepare('UPDATE gp_board SET hidden=? WHERE site=? AND vid=?').bind(b.hide ? 1 : 0, site, vid).run();
+    if (b.hide) return { ok: true };
+  }
+  const mile = Math.min(Math.max(Number(b.mile) || 0, 0), 2200);
+  if (mile < 0.5) return { ok: true };
+  const prev = await env.DB.prepare('SELECT vid, mile, hidden, removed, updated_at FROM gp_board WHERE cid=?').bind(cid).first();
+  if (prev && prev.vid !== vid) return { ok: true };             // someone else's character
+  if (prev && prev.removed) return { ok: true };
+  // plausibility: nobody walks 2,000 miles in a minute. Allow rides and shuttles, but cap how fast the mile can climb.
+  if (prev && mile > prev.mile + 150 + ((now - prev.updated_at) / 60000) * 6) return { ok: true };
+  if (!prev) {
+    const mine = await env.DB.prepare('SELECT COUNT(*) AS n FROM gp_board WHERE site=? AND vid=?').bind(site, vid).first();
+    if (mine.n >= 5) await env.DB.prepare('DELETE FROM gp_board WHERE cid IN (SELECT cid FROM gp_board WHERE site=? AND vid=? ORDER BY mile ASC LIMIT ?)').bind(site, vid, mine.n - 4).run();
+  }
+  const name = cleanName(b.name), stats = cleanStats(b.stats);
+  if (mile > ((stats.hiked || 0) + (stats.yellow || 0)) * 1.15 + 80) return { ok: true };   // the mile has to be backed by miles walked or ridden
+  const days = Math.min(Math.max(Math.round(Number(b.days) || 0), 0), 3000);
+  const hrs = Math.min(Math.max(Number(b.hrs) || 0, 0), 72000);
+  const finished = b.finished === true && mile >= 2190 && hrs >= 30 * 24 ? 1 : 0;   // nobody finishes in under a month of game time
+  const mode = pick(b.mode, ['peaceful', 'challenge']), route = pick(b.route, ['nobo', 'sobo', 'flip']), type = pick(b.type, ['hiker', 'fkt']);
+  const hidden = prev ? prev.hidden : 0;
+  await env.DB.prepare(
+    'INSERT INTO gp_board (cid,site,vid,name,mile,days,hrs,mode,route,type,finished,stats,hidden,first_at,updated_at) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?14) ' +
+    'ON CONFLICT(cid) DO UPDATE SET name=?4, mile=MAX(mile,?5), days=?6, hrs=?7, mode=?8, route=?9, type=?10, finished=MAX(finished,?11), stats=?12, updated_at=?14'
+  ).bind(cid, site, vid, name, mile, days, hrs, mode, route, type, finished, JSON.stringify(stats), hidden, now).run();
+  return { ok: true };
+}
+
+async function readBoard(env, p) {
+  const site = GAME_SITES.has(p.get('site')) ? p.get('site') : 'appalachian';
+  await ensureBoard(env);
+  const tab = pick(p.get('tab'), ['furthest', 'fastest', 'falls']) || 'furthest';
+  const mode = pick(p.get('mode'), ['peaceful', 'challenge']);
+  const me = /^[A-Za-z0-9-]{12,64}$/.test(p.get('me') || '') ? p.get('me') : '';
+  const limitN = Math.min(Math.max(parseInt(p.get('limit') || '50', 10) || 50, 1), 100);
+  const where = "site=?1 AND removed=0 AND hidden=0" + (mode ? ' AND mode=?2' : '') + (tab === 'fastest' ? ' AND finished=1' : '');
+  const order = tab === 'fastest' ? 'hrs ASC, updated_at ASC' : tab === 'falls' ? "CAST(json_extract(stats,'$.falls') AS REAL) DESC, mile DESC" : 'mile DESC, finished DESC, days ASC, first_at ASC';
+  const bind = mode ? [site, mode] : [site];
+  const cols = 'cid,name,mile,days,hrs,mode,route,type,finished,stats,updated_at';
+  const rows = (await env.DB.prepare(`SELECT ${cols} FROM gp_board WHERE ${where} ORDER BY ${order} LIMIT ${limitN}`).bind(...bind).all()).results;
+  const total = (await env.DB.prepare(`SELECT COUNT(*) AS n FROM gp_board WHERE ${where}`).bind(...bind).first()).n;
+  const shape = (r, rank) => { let s = {}; try { s = JSON.parse(r.stats); } catch {} return { rank, id: r.cid === me ? me : '', name: r.name, mile: r.mile, days: r.days, hrs: r.hrs, mode: r.mode, route: r.route, type: r.type, finished: !!r.finished, falls: s.falls || 0, hospital: s.hospital || 0, nights: s.nights || 0, updated: r.updated_at }; };
+  const list = rows.map((r, i) => shape(r, i + 1));
+  let mine = null;
+  if (me) {
+    const r = await env.DB.prepare(`SELECT ${cols} FROM gp_board WHERE cid=?1 AND site=?2 AND removed=0 AND hidden=0`).bind(me, site).first();
+    if (r && (!mode || r.mode === mode) && (tab !== 'fastest' || r.finished)) {
+      let ahead;
+      if (tab === 'fastest') ahead = (await env.DB.prepare(`SELECT COUNT(*) AS n FROM gp_board WHERE ${where} AND hrs<?${bind.length + 1}`).bind(...bind, r.hrs).first()).n;
+      else if (tab === 'falls') ahead = (await env.DB.prepare(`SELECT COUNT(*) AS n FROM gp_board WHERE ${where} AND CAST(json_extract(stats,'$.falls') AS REAL)>?${bind.length + 1}`).bind(...bind, JSON.parse(r.stats).falls || 0).first()).n;
+      else ahead = (await env.DB.prepare(`SELECT COUNT(*) AS n FROM gp_board WHERE ${where} AND mile>?${bind.length + 1}`).bind(...bind, r.mile).first()).n;
+      mine = shape(r, ahead + 1);
+    }
+  }
+  return { tab, mode, total, list, mine };
+}
+
+async function adminBoard(env, req, parts) {
+  await ensureBoard(env);
+  if (req.method === 'GET' && !parts[1]) {
+    const rows = (await env.DB.prepare('SELECT cid,name,mile,days,mode,finished,hidden,removed,updated_at FROM gp_board WHERE site=? ORDER BY updated_at DESC LIMIT 100').bind('appalachian').all()).results;
+    return json({ rows });
+  }
+  if (req.method === 'POST' && parts[1] === 'remove') {
+    const b = await readJson(req);
+    if (typeof b.cid !== 'string') throw new HttpError(400, 'Which entry?');
+    await env.DB.prepare('UPDATE gp_board SET removed=? WHERE cid=?').bind(b.undo ? 0 : 1, b.cid).run();
+    return json({ ok: true });
+  }
+  throw new HttpError(404, 'Not found.');
+}
+
 async function admin(req, env, parts) {
   const ip = await ipHash(req, env);
   if (!(await isAdmin(req, env))) {
@@ -443,6 +565,7 @@ async function admin(req, env, parts) {
     if (!(await alertOwner(env, 'Test alert. New submissions will show up like this.'))) throw new HttpError(502, 'The alert could not be sent. Try again in a few minutes.');
     return json({ ok: true });
   }
+  if (parts[0] === 'board') return adminBoard(env, req, parts);
   if (req.method === 'GET' && parts.length === 1 && parts[0] === 'dashboard') {
     const p = new URL(req.url).searchParams;
     return json(await dashboard(env, p.get('tz'), p.get('site')));
@@ -597,6 +720,8 @@ async function route(req, env, ctx) {
     if (area === 'ping') await recordPing(req, env, body); else await recordEvent(req, env, body);
     return json({ ok: true });
   }
+  if (area === 'board' && req.method === 'POST') return json(await submitBoard(req, env, await readJson(req)));
+  if (area === 'board' && req.method === 'GET') return json(await readBoard(env, url.searchParams));
   if (area === 'facets' && req.method === 'GET') {
     const group = (col) => env.DB.prepare(`SELECT ${col} AS name, COUNT(*) AS n FROM projects WHERE status='approved' GROUP BY ${col} ORDER BY n DESC, name`).all();
     const [s, c] = await Promise.all([group('ai_service'), group('category')]);
