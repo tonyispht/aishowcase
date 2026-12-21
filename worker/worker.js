@@ -365,6 +365,35 @@ function cleanData(d) {
   return out;
 }
 
+// Which hiker an event belongs to: trail name (same filter as the leaderboard) and where they were.
+function cleanWho(w) {
+  const out = {};
+  if (!w || typeof w !== 'object') return out;
+  if (typeof w.name === 'string' && w.name.trim()) out.name = cleanName(w.name);
+  if (typeof w.cid === 'string' && /^[A-Za-z0-9-]{12,64}$/.test(w.cid)) out.cid = w.cid;
+  for (const [k, max] of [['day', 3000], ['hiked', 1e5], ['at', 2200]]) { const v = Number(w[k]); if (Number.isFinite(v) && v >= 0) out[k] = Math.round(Math.min(v, max) * 10) / 10; }
+  if (typeof w.from === 'string' && /^[a-z0-9.-]{1,60}$/i.test(w.from)) out.from = w.from.toLowerCase();
+  return out;
+}
+
+// Adds the hiker (name and current totals from the leaderboard) to dashboard rows. Both tables use the same hashed browser ID.
+async function withHikers(env, rows) {
+  await ensureBoard(env);
+  const vids = [...new Set(rows.map((r) => r.vid).filter(Boolean))], byVid = new Map();
+  for (let i = 0; i < vids.length; i += 90) {
+    const part = vids.slice(i, i + 90);
+    const found = await env.DB.prepare(`SELECT cid,vid,name,mile,days,hrs,mode,route,type,finished,stats FROM gp_board WHERE site='appalachian' AND vid IN (${part.map(() => '?').join(',')}) ORDER BY updated_at DESC`).bind(...part).all();
+    for (const b of found.results) (byVid.get(b.vid) || byVid.set(b.vid, []).get(b.vid)).push(b);
+  }
+  return rows.map(({ vid, ...r }) => {
+    let d = {}; try { d = JSON.parse(r.data || '{}'); } catch {}
+    const mine = byVid.get(vid) || [], row = d.cid ? mine.find((b) => b.cid === d.cid) : mine[0];
+    let hiker = null;
+    if (row) { const { cid, vid: _, stats, ...rest } = row; let s = {}; try { s = JSON.parse(stats); } catch {} hiker = { ...rest, stats: s, guess: !d.cid && mine.length > 1 }; }
+    return { ...r, tag: String(vid || '').slice(0, 4), hiker };
+  });
+}
+
 async function recordEvent(req, env, b) {
   const site = GAME_SITES.has(b.site) ? b.site : '';
   const sid = typeof b.sid === 'string' && /^[A-Za-z0-9-]{16,64}$/.test(b.sid) ? b.sid : '';
@@ -372,7 +401,7 @@ async function recordEvent(req, env, b) {
   await ensureStats(env);
   if (!(await env.DB.prepare('SELECT 1 AS x FROM gp_sessions WHERE sid=? AND site=?').bind(sid, site).first())) return;   // events only count after a ping
   try { await limit(env, 'gp:ev', await ipHash(req, env), 400); } catch (e) { if (e instanceof HttpError) return; throw e; }
-  const data = JSON.stringify(cleanData(b.data)).slice(0, 500);
+  const data = JSON.stringify({ ...cleanData(b.data), ...cleanWho(b.who) });
   await env.DB.prepare('INSERT INTO gp_events (site,at,sid,kind,data) VALUES (?,?,?,?,?)').bind(site, Date.now(), sid, b.kind, data).run();
 }
 
@@ -386,7 +415,7 @@ async function dashboard(env, tz, only) {
   const q = (sql, ...args) => env.DB.prepare(sql).bind(...args);
   const span = (since) => q('SELECT COUNT(*) AS sessions, COUNT(DISTINCT vid) AS players, COALESCE(AVG(CASE WHEN last_at>first_at THEN last_at-first_at END),0) AS avg_ms, COALESCE(MAX(last_at-first_at),0) AS max_ms FROM gp_sessions WHERE site=?1 AND first_at>=?2', site, since);
   const [onlineRows, tDay, tWeek, tMonth, tAll, todaySessions, daily, evDaily, evKinds, progress, devices, qualities, modes, recent, chars, starts, visits] = await Promise.all([
-    q('SELECT sid, device, q, mode, mile, first_at, last_at FROM gp_sessions WHERE site=?1 AND last_at>?2 ORDER BY first_at DESC LIMIT 60', site, now - ONLINE_MS).all(),
+    q('SELECT sid, vid, device, q, mode, mile, first_at, last_at FROM gp_sessions WHERE site=?1 AND last_at>?2 ORDER BY first_at DESC LIMIT 60', site, now - ONLINE_MS).all(),
     span(today).first(), span(week).first(), span(month).first(), span(0).first(),
     q('SELECT first_at, last_at FROM gp_sessions WHERE site=?1 AND last_at>=?2 LIMIT 6000', site, today).all(),
     q('SELECT CAST((first_at-?2)/86400000 AS INTEGER) AS d, COUNT(*) AS sessions, COUNT(DISTINCT vid) AS players FROM gp_sessions WHERE site=?1 AND first_at>=?2 GROUP BY d', site, first).all(),
@@ -396,7 +425,7 @@ async function dashboard(env, tz, only) {
     q("SELECT device AS name, COUNT(*) AS n FROM gp_sessions WHERE site=?1 AND first_at>=?2 AND device<>'' GROUP BY device ORDER BY n DESC", site, month).all(),
     q("SELECT q AS name, COUNT(*) AS n FROM gp_sessions WHERE site=?1 AND first_at>=?2 AND q<>'' GROUP BY q ORDER BY n DESC", site, month).all(),
     q("SELECT mode AS name, COUNT(*) AS n FROM gp_sessions WHERE site=?1 AND first_at>=?2 AND mode<>'' GROUP BY mode ORDER BY n DESC", site, month).all(),
-    q('SELECT at, kind, data FROM gp_events WHERE site=?1 ORDER BY n DESC LIMIT 30', site).all(),
+    q('SELECT e.at, e.kind, e.data, s.vid, s.device, s.q, s.mode, s.mile, s.first_at, s.last_at FROM gp_events e LEFT JOIN gp_sessions s ON s.sid=e.sid WHERE e.site=?1 ORDER BY e.n DESC LIMIT 60', site).all(),
     q("SELECT data FROM gp_events WHERE site=?1 AND kind='char' AND at>=?2 ORDER BY n DESC LIMIT 1500", site, month).all(),
     q("SELECT data FROM gp_events WHERE site=?1 AND kind='start' AND at>=?2 ORDER BY n DESC LIMIT 1500", site, month).all(),
     stats(env, tz, site),
@@ -422,14 +451,15 @@ async function dashboard(env, tz, only) {
     chars: evByDay.char?.[i] || 0, starts: evByDay.start?.[i] || 0, finished: evByDay.finish?.[i] || 0,
   }));
   const buckets100 = Array.from({ length: 22 }, (_, i) => ({ from: i * 100, n: progress.results.find((p) => p.b === i)?.n || 0 }));
+  const [onlineHikers, recentHikers] = [await withHikers(env, onlineRows.results), await withHikers(env, recent.results)];
   return {
-    now, today: today, online: onlineRows.results.map((s) => ({ ...s, mins: Math.max(0, Math.round((now - s.first_at) / 60_000)) })),
+    now, today: today, online: onlineHikers.map((s) => ({ ...s, mins: Math.max(0, Math.round((now - s.first_at) / 60_000)) })),
     peak: Math.max(0, ...series), series, step: STEP,
     spans: { today: tDay, week: tWeek, month: tMonth, all: tAll }, kinds, days, progress: buckets100,
     devices: devices.results, quality: qualities.results, modes: modes.results,
     chars: { total: kinds.char?.total || 0, sex: count(chars.results, 'sex'), age: count(chars.results, 'age'), size: count(chars.results, 'size'), hair: count(chars.results, 'hair'), beard: count(chars.results, 'beard'), top: count(chars.results, 'top'), hat: count(chars.results, 'hat') },
     starts: { mode: count(starts.results, 'mode'), type: count(starts.results, 'type'), route: count(starts.results, 'route'), preset: count(starts.results, 'preset'), dog: count(starts.results, 'dog') },
-    recent: recent.results, visits,
+    recent: recentHikers, visits,
   };
 }
 
@@ -543,7 +573,7 @@ async function readBoard(env, p) {
 async function adminBoard(env, req, parts) {
   await ensureBoard(env);
   if (req.method === 'GET' && !parts[1]) {
-    const rows = (await env.DB.prepare('SELECT cid,name,mile,days,mode,finished,hidden,removed,updated_at FROM gp_board WHERE site=? ORDER BY updated_at DESC LIMIT 100').bind('appalachian').all()).results;
+    const rows = (await env.DB.prepare('SELECT cid,name,mile,days,hrs,mode,route,type,finished,stats,hidden,removed,first_at,updated_at FROM gp_board WHERE site=? ORDER BY updated_at DESC LIMIT 100').bind('appalachian').all()).results;
     return json({ rows });
   }
   if (req.method === 'POST' && parts[1] === 'remove') {
