@@ -541,6 +541,9 @@ async function submitBoard(req, env, b) {
   return { ok: true };
 }
 
+// Only miles walked count on the board: rides and jumps move a hiker's mile, but not the miles on foot in their stats.
+const HIKED = "CAST(json_extract(stats,'$.hiked') AS REAL)";
+const ON_FOOT = `(CASE WHEN json_extract(stats,'$.hiked') IS NULL OR ${HIKED} >= mile - 0.5 THEN mile ELSE ${HIKED} END)`;
 async function readBoard(env, p) {
   const site = GAME_SITES.has(p.get('site')) ? p.get('site') : 'appalachian';
   await ensureBoard(env);
@@ -548,10 +551,10 @@ async function readBoard(env, p) {
   const mode = pick(p.get('mode'), ['peaceful', 'challenge']);
   const me = /^[A-Za-z0-9-]{12,64}$/.test(p.get('me') || '') ? p.get('me') : '';
   const limitN = Math.min(Math.max(parseInt(p.get('limit') || '50', 10) || 50, 1), 100);
-  const where = "site=?1 AND removed=0 AND hidden=0" + (mode ? ' AND mode=?2' : '') + (tab === 'fastest' ? ' AND finished=1' : '');
+  const where = "site=?1 AND removed=0 AND hidden=0" + (mode ? ' AND mode=?2' : '') + (tab === 'fastest' ? ` AND finished=1 AND ${ON_FOOT}>=2190` : '');
   const order = tab === 'fastest' ? 'hrs ASC, updated_at ASC' : tab === 'falls' ? "CAST(json_extract(stats,'$.falls') AS REAL) DESC, mile DESC" : 'mile DESC, finished DESC, days ASC, first_at ASC';
   const bind = mode ? [site, mode] : [site];
-  const cols = 'cid,name,mile,days,hrs,mode,route,type,finished,stats,updated_at';
+  const cols = `cid,name,${ON_FOOT} AS mile,days,hrs,mode,route,type,(finished=1 AND ${ON_FOOT}>=2190) AS finished,stats,updated_at`;
   const rows = (await env.DB.prepare(`SELECT ${cols} FROM gp_board WHERE ${where} ORDER BY ${order} LIMIT ${limitN}`).bind(...bind).all()).results;
   const total = (await env.DB.prepare(`SELECT COUNT(*) AS n FROM gp_board WHERE ${where}`).bind(...bind).first()).n;
   const shape = (r, rank) => { let s = {}; try { s = JSON.parse(r.stats); } catch {} return { rank, id: r.cid === me ? me : '', name: r.name, mile: r.mile, days: r.days, hrs: r.hrs, mode: r.mode, route: r.route, type: r.type, finished: !!r.finished, falls: s.falls || 0, hospital: s.hospital || 0, nights: s.nights || 0, updated: r.updated_at }; };
@@ -563,7 +566,7 @@ async function readBoard(env, p) {
       let ahead;
       if (tab === 'fastest') ahead = (await env.DB.prepare(`SELECT COUNT(*) AS n FROM gp_board WHERE ${where} AND hrs<?${bind.length + 1}`).bind(...bind, r.hrs).first()).n;
       else if (tab === 'falls') ahead = (await env.DB.prepare(`SELECT COUNT(*) AS n FROM gp_board WHERE ${where} AND CAST(json_extract(stats,'$.falls') AS REAL)>?${bind.length + 1}`).bind(...bind, JSON.parse(r.stats).falls || 0).first()).n;
-      else ahead = (await env.DB.prepare(`SELECT COUNT(*) AS n FROM gp_board WHERE ${where} AND mile>?${bind.length + 1}`).bind(...bind, r.mile).first()).n;
+      else ahead = (await env.DB.prepare(`SELECT COUNT(*) AS n FROM gp_board WHERE ${where} AND ${ON_FOOT}>?${bind.length + 1}`).bind(...bind, r.mile).first()).n;
       mine = shape(r, ahead + 1);
     }
   }
