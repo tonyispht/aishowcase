@@ -654,6 +654,105 @@ async function ownerReports(req, env, site, short, what, p, readBody) {
 // Reports from all four trail games end up as one alert, which opens the all-trails dashboard.
 const trailAlert = (env, message) => alertOwner(env, message, 'Trail report', 'https://tonyispht.github.io/AppalachianTrail/all-trails.html#reports');
 
+// ---------- donors: a patch and the birds, in all four trail games ----------
+// Buy Me a Coffee calls POST /api/bmc for every donation (signed with the webhook's secret, which the owner pastes into the all-trails dashboard).
+// A player proves the donation with the email they used, or with a code from the owner: POST /api/donor { email | code } gives this browser a key.
+// The games' room servers check that key through their service binding (host donor.internal). Emails and keys are kept only as hashes.
+const DONATED = ['donation.created', 'recurring_donation.started', 'membership.started', 'wishlist_payment.created'];
+const GIVEN_BACK = ['donation.refunded', 'wishlist_payment.refunded'];
+let donorsReady = null;
+function ensureDonors(env) {
+  return (donorsReady ||= env.DB.batch([
+    env.DB.prepare("CREATE TABLE IF NOT EXISTS gp_donors (id INTEGER PRIMARY KEY AUTOINCREMENT, eh TEXT UNIQUE, ch TEXT UNIQUE, name TEXT NOT NULL DEFAULT '', hint TEXT NOT NULL DEFAULT '', hand INTEGER NOT NULL DEFAULT 0, at INTEGER NOT NULL, state TEXT NOT NULL DEFAULT 'on')"),
+    env.DB.prepare("CREATE TABLE IF NOT EXISTS gp_donor_pay (pid TEXT PRIMARY KEY, donor INTEGER NOT NULL, amount REAL NOT NULL DEFAULT 0, cur TEXT NOT NULL DEFAULT '', at INTEGER NOT NULL, back INTEGER NOT NULL DEFAULT 0)"),
+    env.DB.prepare('CREATE TABLE IF NOT EXISTS gp_donor_keys (kh TEXT PRIMARY KEY, donor INTEGER NOT NULL, at INTEGER NOT NULL)'),
+    env.DB.prepare('CREATE TABLE IF NOT EXISTS gp_settings (k TEXT PRIMARY KEY, v TEXT NOT NULL)'),
+  ]).catch((e) => { donorsReady = null; throw e; }));
+}
+const cleanMail = (v) => { const m = typeof v === 'string' ? v.trim().toLowerCase() : ''; return m.length <= 200 && /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(m) ? m : ''; };
+const mailHint = (m) => m.replace(/^(.{1,2}).*(@.*)$/, '$1…$2');
+const cleanCode = (v) => (typeof v === 'string' ? v.toUpperCase().replace(/[^A-Z0-9]/g, '').slice(0, 24) : '');
+const mailHash = (env, m) => sha(env.SALT + 'donor-mail:' + m), codeHash = (env, c) => sha(env.SALT + 'donor-code:' + c), keyHash = (env, k) => sha(env.SALT + 'donor-key:' + k);
+const setting = async (env, k) => (await env.DB.prepare('SELECT v FROM gp_settings WHERE k=?').bind(k).first())?.v || '';
+const setSetting = (env, k, v) => env.DB.prepare('INSERT INTO gp_settings (k,v) VALUES (?,?) ON CONFLICT(k) DO UPDATE SET v=excluded.v').bind(k, String(v));
+async function signedBy(secret, raw, given) {
+  if (!secret || !/^[0-9a-f]{64}$/i.test(given)) return false;
+  const key = await crypto.subtle.importKey('raw', new TextEncoder().encode(secret), { name: 'HMAC', hash: 'SHA-256' }, false, ['verify']);
+  return crypto.subtle.verify('HMAC', key, Uint8Array.from(given.match(/../g), (h) => parseInt(h, 16)), new TextEncoder().encode(raw));
+}
+async function addDonor(env, mail, name, hand) {
+  const eh = await mailHash(env, mail);
+  await env.DB.prepare("INSERT INTO gp_donors (eh,name,hint,hand,at) VALUES (?,?,?,?,?) ON CONFLICT(eh) DO UPDATE SET state='on', hand=MAX(hand,excluded.hand), name=CASE WHEN excluded.name='' THEN name ELSE excluded.name END").bind(eh, name, mailHint(mail), hand, Date.now()).run();
+  return (await env.DB.prepare('SELECT id FROM gp_donors WHERE eh=?').bind(eh).first()).id;
+}
+async function coffeeHook(req, env, tell) {
+  const raw = await req.text();
+  if (raw.length > 60000) throw new HttpError(413, 'Too large.');
+  await ensureDonors(env);
+  if (!(await signedBy(await setting(env, 'bmc'), raw, (req.headers.get('x-signature-sha256') || '').replace(/^sha256=/, '')))) throw new HttpError(401, 'The signature does not match.');
+  let b; try { b = JSON.parse(raw); } catch { throw new HttpError(400, 'Not JSON.'); }
+  const now = Date.now(), type = String(b?.type || ''), d = b?.data && typeof b.data === 'object' ? b.data : {};
+  await setSetting(env, b?.live_mode === false ? 'bmc_test' : 'bmc_live', now).run();
+  if (b?.live_mode === false) return { ok: true, test: true };          // "Send test event" on their page: proves the connection, gives nothing away
+  const pid = d.id === undefined ? '' : type.split('.')[0] + ':' + String(d.id).slice(0, 60);
+  if (!pid) return { ok: true };
+  if (GIVEN_BACK.includes(type)) {
+    const p = await env.DB.prepare('SELECT donor FROM gp_donor_pay WHERE pid=?').bind(pid).first();
+    if (!p) { await env.DB.prepare('INSERT OR IGNORE INTO gp_donor_pay (pid,donor,at,back) VALUES (?,0,?,1)').bind(pid, now).run(); return { ok: true }; }      // the refund came first
+    await env.DB.batch([env.DB.prepare('UPDATE gp_donor_pay SET back=1 WHERE pid=?').bind(pid),
+      env.DB.prepare("UPDATE gp_donors SET state='off' WHERE id=?1 AND hand=0 AND NOT EXISTS (SELECT 1 FROM gp_donor_pay WHERE donor=?1 AND back=0)").bind(p.donor)]);
+    return { ok: true };
+  }
+  const mail = cleanMail(d.supporter_email);
+  if (!DONATED.includes(type) || !mail || String(d.refunded) === 'true' || (d.object === 'payment' && d.status && d.status !== 'succeeded')) return { ok: true };
+  if (await env.DB.prepare('SELECT 1 FROM gp_donor_pay WHERE pid=?').bind(pid).first()) return { ok: true };          // sent twice
+  const name = reportText(d.supporter_name, 40), id = await addDonor(env, mail, name, 0), amount = Number.isFinite(+d.amount) ? +d.amount : 0, cur = reportText(d.currency, 5);
+  await env.DB.prepare('INSERT OR IGNORE INTO gp_donor_pay (pid,donor,amount,cur,at) VALUES (?,?,?,?,?)').bind(pid, id, amount, cur, now).run();
+  tell(`${name || 'Someone'} donated ${amount} ${cur}. The patch and the birds are waiting for them.`);
+  return { ok: true };
+}
+async function claimDonor(req, env, b) {
+  await ensureDonors(env);
+  const mail = cleanMail(b.email), code = cleanCode(b.code);
+  if (!mail && code.length < 8) throw new HttpError(400, 'Type the email you donated with, or a donor code.');
+  await limit(env, 'gp:donor', await ipHash(req, env), 15);
+  const d = mail ? await env.DB.prepare("SELECT id FROM gp_donors WHERE eh=? AND state='on'").bind(await mailHash(env, mail)).first() : await env.DB.prepare("SELECT id FROM gp_donors WHERE ch=? AND state='on'").bind(await codeHash(env, code)).first();
+  if (!d) throw new HttpError(404, mail ? 'No donation with that email yet. It can take a minute or two. If you paid with PayPal, Apple Pay or Google Pay, try the email of that account.' : 'That code is not right.');
+  const key = [...crypto.getRandomValues(new Uint8Array(24))].map((x) => x.toString(16).padStart(2, '0')).join('');
+  await env.DB.batch([env.DB.prepare('INSERT INTO gp_donor_keys (kh,donor,at) VALUES (?,?,?)').bind(await keyHash(env, key), d.id, Date.now()),
+    env.DB.prepare('DELETE FROM gp_donor_keys WHERE donor=?1 AND kh NOT IN (SELECT kh FROM gp_donor_keys WHERE donor=?1 ORDER BY at DESC LIMIT 6)').bind(d.id)]);      // six browsers each, so one email cannot serve the whole internet
+  return { ok: true, key };
+}
+async function checkDonor(env, b) {
+  if (typeof b.key !== 'string' || !/^[0-9a-f]{48}$/.test(b.key)) return { ok: false };
+  await ensureDonors(env);
+  return { ok: !!(await env.DB.prepare("SELECT 1 FROM gp_donor_keys k JOIN gp_donors d ON d.id=k.donor WHERE k.kh=? AND d.state='on'").bind(await keyHash(env, b.key)).first()) };
+}
+async function ownerDonors(req, env, what, readBody) {
+  await ensureDonors(env);
+  if (req.method === 'GET' && what === '') {
+    const [rows, st] = await env.DB.batch([
+      env.DB.prepare('SELECT d.id,d.name,d.hint,d.hand,d.at,d.state,(SELECT COUNT(*) FROM gp_donor_keys k WHERE k.donor=d.id) AS used,(SELECT COALESCE(SUM(amount),0) FROM gp_donor_pay p WHERE p.donor=d.id AND p.back=0) AS amount,(SELECT MAX(cur) FROM gp_donor_pay p WHERE p.donor=d.id) AS cur FROM gp_donors d ORDER BY d.id DESC LIMIT 300'),
+      env.DB.prepare("SELECT k, CASE WHEN k='bmc' THEN '1' ELSE v END AS v FROM gp_settings WHERE k LIKE 'bmc%'")]);          // the secret itself never leaves the server
+    const s = Object.fromEntries(st.results.map((r) => [r.k, +r.v]));
+    return { linked: !!s.bmc, test: s.bmc_test || 0, live: s.bmc_live || 0, rows: rows.results };
+  }
+  if (req.method === 'POST' && what === 'set') {
+    const b = await readBody(), id = Number.isInteger(b.id) ? b.id : 0, name = reportText(b.name, 40);
+    if (typeof b.secret === 'string') { const v = b.secret.trim(); if (v.length < 8 || v.length > 200) throw new HttpError(400, 'That does not look like a signing secret.'); await env.DB.batch([setSetting(env, 'bmc', v), env.DB.prepare("DELETE FROM gp_settings WHERE k IN ('bmc_test','bmc_live')")]); return { ok: true }; }
+    if (b.email !== undefined) { const m = cleanMail(b.email); if (!m) throw new HttpError(400, 'That is not an email address.'); return { ok: true, id: await addDonor(env, m, name, 1) }; }
+    if (b.code) {
+      const c = [...crypto.getRandomValues(new Uint8Array(12))].map((x) => 'ABCDEFGHJKMNPQRSTUVWXYZ23456789'[x % 31]).join(''), code = c.match(/.{4}/g).join('-');
+      await env.DB.prepare('INSERT INTO gp_donors (ch,name,hint,hand,at) VALUES (?,?,?,1,?)').bind(await codeHash(env, c), name, 'code …' + c.slice(-4), Date.now()).run(); return { ok: true, code };
+    }
+    if (!id || !['on', 'off', 'delete'].includes(b.state)) throw new HttpError(400, 'What should happen?');
+    if (b.state === 'delete') await env.DB.batch([env.DB.prepare('DELETE FROM gp_donor_keys WHERE donor=?').bind(id), env.DB.prepare('DELETE FROM gp_donors WHERE id=?').bind(id)]);
+    else await env.DB.prepare('UPDATE gp_donors SET state=? WHERE id=?').bind(b.state, id).run();
+    return { ok: true };
+  }
+  throw new HttpError(404, 'Not found.');
+}
+
 async function admin(req, env, parts) {
   const ip = await ipHash(req, env);
   if (!(await isAdmin(req, env))) {
@@ -666,6 +765,7 @@ async function admin(req, env, parts) {
   }
   if (parts[0] === 'board') return adminBoard(env, req, parts);
   if (parts[0] === 'reports' && parts.length <= 2) return json(await ownerReports(req, env, 'appalachian', 'AT', parts[1] || '', new URL(req.url).searchParams, () => readJson(req)));
+  if (parts[0] === 'donors' && parts.length <= 2) return json(await ownerDonors(req, env, parts[1] || '', () => readJson(req)));
   if (req.method === 'GET' && parts.length === 1 && parts[0] === 'dashboard') {
     const p = new URL(req.url).searchParams;
     return json(await dashboard(env, p.get('tz'), p.get('site')));
@@ -807,6 +907,7 @@ async function route(req, env, ctx) {
   if (req.method === 'OPTIONS') return new Response(null, { status: 204, headers: CORS });
   // The other trail games' workers ask for a phone alert through their service binding. No public request can carry this host name.
   if (url.hostname === 'alert.internal') { const b = await readJson(req); return json({ ok: await trailAlert(env, reportText(b.message, 400)) }); }
+  if (url.hostname === 'donor.internal') return json(await checkDonor(env, await readJson(req)));
   if (parts.length === 0) return Response.redirect(env.SITE_URL, 302);
   if (parts[0] === 'mcp') return mcp(req, env);
   if (parts[0] === 'img' && parts[1] && req.method === 'GET') return image(req, env, parts[1]);
@@ -822,6 +923,8 @@ async function route(req, env, ctx) {
     if (area === 'ping') await recordPing(req, env, body); else await recordEvent(req, env, body);
     return json({ ok: true });
   }
+  if (area === 'bmc' && req.method === 'POST') return json(await coffeeHook(req, env, (m) => ctx.waitUntil(alertOwner(env, m, 'New donation', 'https://tonyispht.github.io/AppalachianTrail/all-trails.html#donors'))));
+  if (area === 'donor' && req.method === 'POST') return json(id === 'check' ? await checkDonor(env, await readJson(req)) : await claimDonor(req, env, await readJson(req)));
   if (area === 'report' && req.method === 'POST') return json(await submitReport(req, env, 'appalachian', 'AT', await readJson(req), (m) => ctx.waitUntil(trailAlert(env, m))));
   if (area === 'board' && req.method === 'POST') return json(await submitBoard(req, env, await readJson(req)));
   if (area === 'board' && req.method === 'GET') return json(await readBoard(env, url.searchParams));
