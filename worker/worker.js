@@ -24,12 +24,38 @@ async function isAdmin(req, env) {
   return !!env.ADMIN_KEY && !!given && (await sha(given)) === (await sha(env.ADMIN_KEY));
 }
 
-// Records the attempt and rejects it if this visitor is over the daily limit.
+// ---------- keeping inside Cloudflare's free daily allowance (5 million rows read; the same block in all four games' servers) ----------
+// Every row a query looks at counts, so nothing that repeats may recount old rows: limits keep one counter each, and the owner's numbers are
+// worked out once in a while and kept in gp_cache. Each saved number may spend SPEND rows a day; past that it is refreshed every half hour only,
+// so a dashboard left open all day cannot use the allowance up.
+const MIN = 60_000, SPEND = 150_000;
+let saverReady = null;
+function ensureSaver(env) {
+  return (saverReady ||= env.DB.batch([
+    env.DB.prepare('CREATE TABLE IF NOT EXISTS gp_limits (k TEXT PRIMARY KEY, day INTEGER NOT NULL, n INTEGER NOT NULL) WITHOUT ROWID'),
+    env.DB.prepare('CREATE TABLE IF NOT EXISTS gp_cache (k TEXT PRIMARY KEY, at INTEGER NOT NULL, day INTEGER NOT NULL, spent INTEGER NOT NULL, v TEXT NOT NULL) WITHOUT ROWID'),
+  ]).catch((e) => { saverReady = null; throw e; }));
+}
+// Counts the attempt and rejects it if this visitor is over the limit for the day (days start at midnight UTC).
 async function limit(env, kind, ip, max) {
-  const since = Date.now() - DAY;
-  const row = await env.DB.prepare('SELECT COUNT(*) AS n FROM events WHERE kind=? AND ip_hash=? AND created_at>?').bind(kind, ip, since).first();
-  if (row.n >= max) throw new HttpError(429, 'Daily limit reached. Try again tomorrow.');
-  await env.DB.prepare('INSERT INTO events VALUES (?,?,?)').bind(kind, ip, Date.now()).run();
+  await ensureSaver(env);
+  const day = Math.floor(Date.now() / DAY);
+  const row = await env.DB.prepare(
+    'INSERT INTO gp_limits VALUES (?1,?2,1) ON CONFLICT(k) DO UPDATE SET n=CASE WHEN day=?2 THEN n+1 ELSE 1 END, day=?2 WHERE day<>?2 OR n<?3 RETURNING n'
+  ).bind(`${kind}|${ip}`, day, max).first();
+  if (!row) throw new HttpError(429, 'Daily limit reached. Try again tomorrow.');
+  if (Math.random() < 0.002) await env.DB.prepare('DELETE FROM gp_limits WHERE day<?').bind(day - 1).run();
+}
+// `today` (the owner's midnight) must match; `stamp` may change to ask for fresh numbers sooner. make(all) runs its queries through all(), which counts the rows.
+async function remember(env, name, ms, today, stamp, make) {
+  await ensureSaver(env);
+  const now = Date.now(), day = Math.floor(now / DAY), row = await env.DB.prepare('SELECT * FROM gp_cache WHERE k=?').bind(name).first();
+  const spent = row && row.day === day ? row.spent : 0;
+  if (row) { try { const c = JSON.parse(row.v), age = now - row.at; if (c.today === today && (spent > SPEND ? age < 30 * MIN : age < ms && c.stamp === stamp)) return c.data; } catch {} }
+  let rows = 0;
+  const data = await make(async (...list) => { const r = await env.DB.batch(list); for (const x of r) rows += x.meta?.rows_read || 0; return r.map((x) => x.results); });
+  await env.DB.prepare('INSERT INTO gp_cache VALUES (?1,?2,?3,?4,?5) ON CONFLICT(k) DO UPDATE SET at=?2, day=?3, spent=?4, v=?5').bind(name, now, day, spent + rows, JSON.stringify({ today, stamp, data })).run();
+  return data;
 }
 
 async function readJson(req) {
@@ -280,7 +306,9 @@ async function recordVisit(req, env, body) {
 // Cheap check the owner page repeats: what has arrived since visit number `after`?
 async function pulse(env, after, only) {
   const site = Object.hasOwn(SITES, only) ? only : '';
-  const row = await env.DB.prepare("SELECT COUNT(*) AS visits, COALESCE(SUM(is_new),0) AS fresh, MAX(n) AS latest FROM visits WHERE n>?1 AND (?2='' OR site=?2)").bind(after, site).first();
+  // the first check (after=0) only needs to know where the list ends, not to count it all
+  const row = after ? await env.DB.prepare("SELECT COUNT(*) AS visits, COALESCE(SUM(is_new),0) AS fresh, (SELECT MAX(n) FROM visits) AS latest FROM visits WHERE n>?1 AND (?2='' OR site=?2)").bind(after, site).first()
+    : { visits: 0, fresh: 0, latest: (await env.DB.prepare('SELECT MAX(n) AS n FROM visits').first()).n };
   let online = 0;
   if (GAME_SITES.has(site)) {
     try { await ensureStats(env); online = (await env.DB.prepare('SELECT COUNT(*) AS n FROM gp_sessions WHERE site=? AND last_at>?').bind(site, Date.now() - ONLINE_MS).first()).n; } catch {}
@@ -295,17 +323,23 @@ async function stats(env, tz, only) {
   const today = Math.floor((Date.now() - shift) / DAY) * DAY + shift;
   const first = today - 13 * DAY;
   const q = (sql, ...args) => env.DB.prepare(sql).bind(...args);
-  const span = (since) => q("SELECT COUNT(*) AS visits, COUNT(DISTINCT visitor) AS visitors FROM visits WHERE at>=?1 AND (?2='' OR site=?2)", since, site);
-  const [day, week, month, all, daily, sources, recent, gallery] = (await env.DB.batch([
-    span(today), span(today - 6 * DAY), span(today - 29 * DAY), span(0),
-    q("SELECT CAST((at-?1)/86400000 AS INTEGER) AS day, COUNT(*) AS visits, SUM(is_new) AS fresh FROM visits WHERE at>=?1 AND (?2='' OR site=?2) GROUP BY day", first, site),
-    q("SELECT source AS name, COUNT(*) AS n FROM visits WHERE at>=?1 AND (?2='' OR site=?2) GROUP BY source ORDER BY n DESC LIMIT 8", today - 29 * DAY, site),
-    q("SELECT at, is_new, source, site FROM visits WHERE ?1='' OR site=?1 ORDER BY n DESC LIMIT 10", site),
-    q("SELECT (SELECT COUNT(*) FROM projects WHERE status='approved') AS live, (SELECT COUNT(*) FROM projects WHERE status='pending') AS waiting, (SELECT COUNT(*) FROM ratings) AS ratings"),
-  ])).map((r) => r.results);
-  const byDay = new Map(daily.map((d) => [d.day, d]));
+  const month0 = today - 29 * DAY, [last] = (await q('SELECT MAX(n) AS n FROM visits').all()).results;
+  const long = await remember(env, `visits:${site}`, 10 * MIN, today, 0, async (all) => {
+    const [[t], daily, sources] = await all(
+      q("SELECT COUNT(CASE WHEN at>=?2 THEN 1 END) AS wn, COUNT(DISTINCT CASE WHEN at>=?2 THEN visitor END) AS wp, COUNT(CASE WHEN at>=?3 THEN 1 END) AS mn, COUNT(DISTINCT CASE WHEN at>=?3 THEN visitor END) AS mp, COUNT(*) AS an, COUNT(DISTINCT visitor) AS ap FROM visits WHERE (?1='' OR site=?1)", site, today - 6 * DAY, month0),
+      q("SELECT CAST((at-?1)/86400000 AS INTEGER) AS day, COUNT(*) AS visits, SUM(is_new) AS fresh FROM visits WHERE at>=?1 AND (?2='' OR site=?2) GROUP BY day", first, site),
+      q("SELECT source AS name, COUNT(*) AS n FROM visits WHERE at>=?1 AND (?2='' OR site=?2) GROUP BY source ORDER BY n DESC LIMIT 8", month0, site));
+    return { week: { visits: t.wn, visitors: t.wp }, month: { visits: t.mn, visitors: t.mp }, all: { visits: t.an, visitors: t.ap }, daily, sources };
+  });
+  // counted again only when somebody new has come in
+  const [day, recent] = await remember(env, `visits-today:${site}`, 10 * MIN, today, last.n || 0, (all) => all(
+    q("SELECT COUNT(*) AS visits, COUNT(DISTINCT visitor) AS visitors, COALESCE(SUM(is_new),0) AS fresh FROM visits WHERE at>=?1 AND (?2='' OR site=?2)", today, site),
+    q("SELECT at, is_new, source, site FROM visits WHERE ?1='' OR site=?1 ORDER BY n DESC LIMIT 10", site)));
+  const gallery = (await q("SELECT (SELECT COUNT(*) FROM projects WHERE status='approved') AS live, (SELECT COUNT(*) FROM projects WHERE status='pending') AS waiting, (SELECT COUNT(*) FROM ratings) AS ratings").all()).results;
+  const { week, month, all, daily, sources } = long, { fresh: freshToday, ...dayRow } = day[0];
+  const byDay = new Map(daily.map((d) => [d.day, d])).set(13, { visits: dayRow.visits, fresh: freshToday });
   return {
-    today: day[0], week: week[0], month: month[0], all: all[0],
+    today: dayRow, week, month, all,
     days: Array.from({ length: 14 }, (_, i) => ({ at: first + i * DAY, visits: byDay.get(i)?.visits || 0, fresh: byDay.get(i)?.fresh || 0 })),
     sources, gallery: gallery[0], sites: SITES,
     recent: recent.map((v) => ({ ...v, site_name: SITES[v.site] || v.site })),
@@ -341,10 +375,12 @@ async function recordPing(req, env, b) {
   if (!site || !sid || !raw || BOTS.test(req.headers.get('User-Agent') || '')) return;
   await ensureStats(env);
   const now = Date.now();
-  const known = await env.DB.prepare('SELECT 1 AS x FROM gp_sessions WHERE sid=?').bind(sid).first();
+  const known = await env.DB.prepare('SELECT last_at, q, mode FROM gp_sessions WHERE sid=?').bind(sid).first();
   if (!known) { try { await limit(env, 'gp:new', await ipHash(req, env), 60); } catch (e) { if (e instanceof HttpError) return; throw e; } }
   const vid = await sha(env.SALT + 'gp:' + site + ':' + raw);
   const device = pick(b.device, ['phone', 'tablet', 'desktop']), q = pick(b.q, ['low', 'med', 'high', 'ultra']), mode = pick(b.mode, ['peaceful', 'challenge']);
+  // The games say hello every 30 s. Writing every second one is enough: a player counts as online for 2 minutes.
+  if (known && now - known.last_at < 45_000 && known.q === q && known.mode === mode) return;
   const mile = Math.min(Math.max(Number(b.mile) || 0, 0), 2200);
   await env.DB.prepare(
     'INSERT INTO gp_sessions (sid,site,vid,first_at,last_at,device,q,mode,mile) VALUES (?1,?2,?3,?4,?4,?5,?6,?7,?8) ' +
@@ -411,54 +447,71 @@ async function dashboard(env, tz, only) {
   const now = Date.now();
   const shift = Math.min(Math.max(parseInt(tz, 10) || 0, -900), 900) * 60_000;
   const today = Math.floor((now - shift) / DAY) * DAY + shift;
-  const first = today - 13 * DAY, week = today - 6 * DAY, month = today - 29 * DAY;
+  const STEP = 10 * MIN, first = today - 13 * DAY, week = today - 6 * DAY, month = today - 29 * DAY;
   const q = (sql, ...args) => env.DB.prepare(sql).bind(...args);
-  const span = (since) => q('SELECT COUNT(*) AS sessions, COUNT(DISTINCT vid) AS players, COALESCE(AVG(CASE WHEN last_at>first_at THEN last_at-first_at END),0) AS avg_ms, COALESCE(MAX(last_at-first_at),0) AS max_ms FROM gp_sessions WHERE site=?1 AND first_at>=?2', site, since);
-  const [onlineRows, tDay, tWeek, tMonth, tAll, todaySessions, daily, evDaily, evKinds, progress, devices, qualities, modes, recent, chars, starts, visits] = await Promise.all([
-    q('SELECT sid, vid, device, q, mode, mile, first_at, last_at FROM gp_sessions WHERE site=?1 AND last_at>?2 ORDER BY first_at DESC LIMIT 60', site, now - ONLINE_MS).all(),
-    span(today).first(), span(week).first(), span(month).first(), span(0).first(),
-    q('SELECT first_at, last_at FROM gp_sessions WHERE site=?1 AND last_at>=?2 LIMIT 6000', site, today).all(),
-    q('SELECT CAST((first_at-?2)/86400000 AS INTEGER) AS d, COUNT(*) AS sessions, COUNT(DISTINCT vid) AS players FROM gp_sessions WHERE site=?1 AND first_at>=?2 GROUP BY d', site, first).all(),
-    q('SELECT kind, CAST((at-?2)/86400000 AS INTEGER) AS d, COUNT(*) AS n FROM gp_events WHERE site=?1 AND at>=?2 GROUP BY kind, d', site, first).all(),
-    q('SELECT kind, COUNT(*) AS total, COALESCE(SUM(at>=?2),0) AS today, COALESCE(SUM(at>=?3),0) AS week, COALESCE(SUM(at>=?4),0) AS month FROM gp_events WHERE site=?1 GROUP BY kind', site, today, week, month).all(),
-    q('SELECT CAST(mile/100 AS INTEGER) AS b, COUNT(*) AS n FROM gp_sessions WHERE site=?1 AND mile>0.5 GROUP BY b', site).all(),
-    q("SELECT device AS name, COUNT(*) AS n FROM gp_sessions WHERE site=?1 AND first_at>=?2 AND device<>'' GROUP BY device ORDER BY n DESC", site, month).all(),
-    q("SELECT q AS name, COUNT(*) AS n FROM gp_sessions WHERE site=?1 AND first_at>=?2 AND q<>'' GROUP BY q ORDER BY n DESC", site, month).all(),
-    q("SELECT mode AS name, COUNT(*) AS n FROM gp_sessions WHERE site=?1 AND first_at>=?2 AND mode<>'' GROUP BY mode ORDER BY n DESC", site, month).all(),
-    q('SELECT e.at, e.kind, e.data, s.vid, s.device, s.q, s.mode, s.mile, s.first_at, s.last_at FROM gp_events e LEFT JOIN gp_sessions s ON s.sid=e.sid WHERE e.site=?1 ORDER BY e.n DESC LIMIT 60', site).all(),
-    q("SELECT data FROM gp_events WHERE site=?1 AND kind='char' AND at>=?2 ORDER BY n DESC LIMIT 1500", site, month).all(),
-    q("SELECT data FROM gp_events WHERE site=?1 AND kind='start' AND at>=?2 ORDER BY n DESC LIMIT 1500", site, month).all(),
-    stats(env, tz, site),
-  ]);
-  // people on at the same moment, in 10-minute steps since the owner's midnight
-  const STEP = 10 * 60_000, buckets = Math.max(1, Math.ceil((now - today) / STEP));
-  const series = new Array(buckets).fill(0);
-  for (const s of todaySessions.results) {
-    const a = Math.max(0, Math.floor((s.first_at - today) / STEP)), z = Math.min(buckets - 1, Math.floor((s.last_at + 60_000 - today) / STEP));
-    for (let i = a; i <= z; i++) series[i]++;
-  }
   const count = (rows, key) => {
     const m = new Map();
     for (const r of rows) { let d; try { d = JSON.parse(r.data); } catch { continue; } const v = d[key]; if (v === undefined || v === '') continue; m.set(String(v), (m.get(String(v)) || 0) + 1); }
     return [...m].map(([name, n]) => ({ name, n })).sort((x, y) => y.n - x.n).slice(0, 8);
   };
-  const kinds = Object.fromEntries(evKinds.results.map((k) => [k.kind, k]));
-  const evByDay = {};
-  for (const e of evDaily.results) (evByDay[e.kind] ||= {})[e.d] = e.n;
-  const byDay = new Map(daily.results.map((d) => [d.d, d]));
+  const [onlineRows, last] = await Promise.all([
+    q('SELECT sid, vid, device, q, mode, mile, first_at, last_at FROM gp_sessions WHERE site=?1 AND last_at>?2 ORDER BY first_at DESC LIMIT 60', site, now - ONLINE_MS).all(),
+    q('SELECT MAX(n) AS n FROM gp_events').first(),
+  ]);
+  // Who is on is read every time. The rest comes from remember(): today's play every 2 minutes, the activity list when something happened, history every 10.
+  const [todayPlay, recentHikers, long, visits] = await Promise.all([
+    remember(env, `today:${site}`, 2 * MIN, today, 0, async (all) => {
+      const [rows] = await all(q('SELECT vid, first_at, last_at FROM gp_sessions WHERE site=?1 AND last_at>=?2 LIMIT 20000', site, today));
+      const mine = rows.filter((r) => r.first_at >= today), long = mine.map((r) => r.last_at - r.first_at).filter((ms) => ms > 0);
+      // people on at the same moment, in 10-minute steps since the owner's midnight
+      const steps = Math.max(1, Math.ceil((now - today) / STEP)), series = new Array(steps).fill(0);
+      for (const s of rows) {
+        const a = Math.max(0, Math.floor((s.first_at - today) / STEP)), z = Math.min(steps - 1, Math.floor((s.last_at + 60_000 - today) / STEP));
+        for (let i = a; i <= z; i++) series[i]++;
+      }
+      return { series, day: { sessions: mine.length, players: new Set(mine.map((r) => r.vid)).size, avg_ms: long.length ? long.reduce((a, b) => a + b, 0) / long.length : 0, max_ms: long.reduce((a, b) => Math.max(a, b), 0) } };
+    }),
+    // the + keeps SQLite on the newest-first order, so it stops after 60 rows instead of sorting them all
+    remember(env, `feed:${site}`, 2 * MIN, today, last.n || 0, async (all) => withHikers(env, (await all(q('SELECT e.at, e.kind, e.data, s.vid, s.device, s.q, s.mode, s.mile, s.first_at, s.last_at FROM gp_events e LEFT JOIN gp_sessions s ON s.sid=e.sid WHERE +e.site=?1 ORDER BY e.n DESC LIMIT 60', site)))[0])),
+    // one pass over the sessions and one over the events, added up here, instead of a pass for every table on the page
+    remember(env, `play:${site}`, 10 * MIN, today, 0, async (all) => {
+      const [[t], daily, mix, evs, chars, starts] = await all(
+        q(`SELECT ${[['w', 'first_at>=?2'], ['m', 'first_at>=?3'], ['e', '1']].map(([k, c]) => `COUNT(CASE WHEN ${c} THEN 1 END) AS ${k}s, COUNT(DISTINCT CASE WHEN ${c} THEN vid END) AS ${k}p, COALESCE(AVG(CASE WHEN ${c} AND last_at>first_at THEN last_at-first_at END),0) AS ${k}v, COALESCE(MAX(CASE WHEN ${c} THEN last_at-first_at END),0) AS ${k}x`).join(', ')} FROM gp_sessions WHERE site=?1`, site, week, month),
+        q('SELECT CAST((first_at-?2)/86400000 AS INTEGER) AS d, COUNT(*) AS sessions, COUNT(DISTINCT vid) AS players FROM gp_sessions WHERE site=?1 AND first_at>=?2 GROUP BY d', site, first),
+        q('SELECT device, q, mode, first_at>=?2 AS lately, CASE WHEN mile>0.5 THEN CAST(mile/100 AS INTEGER) ELSE -1 END AS b, COUNT(*) AS n FROM gp_sessions WHERE site=?1 GROUP BY 1,2,3,4,5', site, month),
+        q('SELECT kind, CASE WHEN at>=?2 THEN CAST((at-?2)/86400000 AS INTEGER) ELSE -1 END AS d, COUNT(*) AS n FROM gp_events WHERE site=?1 GROUP BY kind, d', site, month),
+        q("SELECT data FROM gp_events WHERE site=?1 AND kind='char' AND at>=?2 ORDER BY n DESC LIMIT 1500", site, month),
+        q("SELECT data FROM gp_events WHERE site=?1 AND kind='start' AND at>=?2 ORDER BY n DESC LIMIT 1500", site, month));
+      const span3 = (k) => ({ sessions: t[k + 's'], players: t[k + 'p'], avg_ms: t[k + 'v'], max_ms: t[k + 'x'] });
+      const add = (rows, key) => { const m = new Map(); for (const r of rows) if (r[key] !== '') m.set(r[key], (m.get(r[key]) || 0) + r.n); return [...m].map(([name, n]) => ({ name, n })).sort((x, y) => y.n - x.n || (x.name < y.name ? -1 : 1)); };
+      const lately = mix.filter((r) => r.lately), kinds = {}, evByDay = {};
+      for (const e of evs) {
+        const k = (kinds[e.kind] ||= { kind: e.kind, total: 0, today: 0, week: 0, month: 0 });
+        k.total += e.n; if (e.d >= 0) k.month += e.n; if (e.d >= 23) k.week += e.n; if (e.d >= 29) k.today += e.n;      // day 29 is today
+        if (e.d >= 16) (evByDay[e.kind] ||= {})[e.d - 16] = e.n;
+      }
+      const tally = (rows, keys) => Object.fromEntries(keys.map((k) => [k, count(rows, k)]));
+      return { week: span3('w'), month: span3('m'), all: span3('e'), daily, kinds, evByDay, progress: add(mix.filter((r) => r.b >= 0), 'b'),
+        devices: add(lately, 'device'), quality: add(lately, 'q'), modes: add(lately, 'mode'),
+        chars: tally(chars, ['sex', 'age', 'size', 'hair', 'beard', 'top', 'hat']), starts: tally(starts, ['mode', 'type', 'route', 'preset', 'dog']) };
+    }),
+    stats(env, tz, site),
+  ]);
+  const { series } = todayPlay, { kinds, evByDay } = long;
+  const byDay = new Map(long.daily.map((d) => [d.d, d])).set(13, todayPlay.day);
   const days = Array.from({ length: 14 }, (_, i) => ({
     at: first + i * DAY, sessions: byDay.get(i)?.sessions || 0, players: byDay.get(i)?.players || 0,
     chars: evByDay.char?.[i] || 0, starts: evByDay.start?.[i] || 0, finished: evByDay.finish?.[i] || 0,
   }));
-  const buckets100 = Array.from({ length: 22 }, (_, i) => ({ from: i * 100, n: progress.results.find((p) => p.b === i)?.n || 0 }));
-  const [onlineHikers, recentHikers] = [await withHikers(env, onlineRows.results), await withHikers(env, recent.results)];
+  const buckets100 = Array.from({ length: 22 }, (_, i) => ({ from: i * 100, n: long.progress.find((p) => p.name === i)?.n || 0 }));
+  const onlineHikers = await withHikers(env, onlineRows.results);
   return {
     now, today: today, online: onlineHikers.map((s) => ({ ...s, mins: Math.max(0, Math.round((now - s.first_at) / 60_000)) })),
     peak: Math.max(0, ...series), series, step: STEP,
-    spans: { today: tDay, week: tWeek, month: tMonth, all: tAll }, kinds, days, progress: buckets100,
-    devices: devices.results, quality: qualities.results, modes: modes.results,
-    chars: { total: kinds.char?.total || 0, sex: count(chars.results, 'sex'), age: count(chars.results, 'age'), size: count(chars.results, 'size'), hair: count(chars.results, 'hair'), beard: count(chars.results, 'beard'), top: count(chars.results, 'top'), hat: count(chars.results, 'hat') },
-    starts: { mode: count(starts.results, 'mode'), type: count(starts.results, 'type'), route: count(starts.results, 'route'), preset: count(starts.results, 'preset'), dog: count(starts.results, 'dog') },
+    spans: { today: todayPlay.day, week: long.week, month: long.month, all: long.all }, kinds, days, progress: buckets100,
+    devices: long.devices, quality: long.quality, modes: long.modes,
+    chars: { total: kinds.char?.total || 0, ...long.chars },
+    starts: long.starts,
     recent: recentHikers, visits,
   };
 }
