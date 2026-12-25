@@ -108,12 +108,12 @@ function fields(input) {
 
 // Phone alert through ntfy.sh. NTFY_TOPIC is a secret; without it nothing is sent.
 // A failed alert never blocks a submission.
-async function alertOwner(env, message) {
+async function alertOwner(env, message, title = 'AI Showcase', page = `${env.SITE_URL}admin.html`) {
   if (!env.NTFY_TOPIC) return false;
   try {
     const res = await fetch(env.NTFY_URL || 'https://ntfy.sh/', {
       method: 'POST',
-      body: JSON.stringify({ topic: env.NTFY_TOPIC, title: 'AI Showcase', message, click: `${env.SITE_URL}admin.html` }),
+      body: JSON.stringify({ topic: env.NTFY_TOPIC, title, message, click: page }),
       signal: AbortSignal.timeout(4000),
     });
     if (!res.ok) console.error('alert failed', res.status);
@@ -588,6 +588,72 @@ async function adminBoard(env, req, parts) {
   throw new HttpError(404, 'Not found.');
 }
 
+// ---------- problem reports from players (owner's inbox; the same block in all four games' servers) ----------
+// POST /api/report = { key, kind, text, contact, img (data URL), info }. Pictures are in a table of their own so the list stays quick.
+// Owner key only: GET /api/admin/reports, GET /api/admin/reports/image?id=, POST /api/admin/reports/set { id, state: open | fixed | delete }.
+const REPORT_KINDS = ['stuck', 'looks', 'controls', 'lost', 'slow', 'idea', 'other'];
+let reportsReady = null;
+function ensureReports(env) {
+  return (reportsReady ||= env.DB.batch([
+    env.DB.prepare("CREATE TABLE IF NOT EXISTS gp_reports (id INTEGER PRIMARY KEY AUTOINCREMENT, key TEXT NOT NULL UNIQUE, site TEXT NOT NULL, at INTEGER NOT NULL, vid TEXT NOT NULL DEFAULT '', kind TEXT NOT NULL, text TEXT NOT NULL, contact TEXT NOT NULL DEFAULT '', info TEXT NOT NULL DEFAULT '{}', pic INTEGER NOT NULL DEFAULT 0, state TEXT NOT NULL DEFAULT 'open')"),
+    env.DB.prepare('CREATE TABLE IF NOT EXISTS gp_report_img (id INTEGER PRIMARY KEY, img TEXT NOT NULL)'),
+    env.DB.prepare('CREATE INDEX IF NOT EXISTS idx_gp_reports ON gp_reports(site, at)'),
+  ]).catch((e) => { reportsReady = null; throw e; }));
+}
+const reportText = (v, n) => (typeof v === 'string' ? v.replace(/[\u0000-\u0009\u000b-\u001f\u007f]+/g, ' ').trim().slice(0, n) : '');
+function reportInfo(d) {
+  const out = {};
+  if (!d || typeof d !== 'object' || Array.isArray(d)) return out;
+  for (const [k, v] of Object.entries(d).slice(0, 30)) {
+    if (!/^[a-z][A-Za-z0-9]{0,15}$/.test(k)) continue;
+    if ((typeof v === 'number' && Number.isFinite(v)) || typeof v === 'boolean') out[k] = v;
+    else if (typeof v === 'string') out[k] = reportText(v, 220);
+    else if (Array.isArray(v)) out[k] = v.slice(0, 6).map((x) => reportText(x, 340));
+  }
+  return out;
+}
+async function submitReport(req, env, site, short, b, tell) {
+  const key = typeof b.key === 'string' && /^[A-Za-z0-9-]{16,64}$/.test(b.key) ? b.key : '', text = reportText(b.text, 1000), kind = REPORT_KINDS.includes(b.kind) ? b.kind : 'other';
+  if (!key || (text.length < 3 && kind !== 'slow')) throw new HttpError(400, 'Add a few words so we know what to look for.');
+  const img = typeof b.img === 'string' && b.img.length < 420000 && /^data:image\/(jpeg|png|webp);base64,[A-Za-z0-9+/]+=*$/.test(b.img) ? b.img : '';
+  await ensureReports(env);
+  const find = () => env.DB.prepare('SELECT id FROM gp_reports WHERE key=?').bind(key).first(), known = await find();
+  if (known) return { ok: true, id: short + '-' + known.id };          // the same report sent twice (a lost answer, or the waiting copy)
+  const now = Date.now(), ip = await ipHash(req, env);
+  if ((await env.DB.prepare('SELECT COUNT(*) AS n FROM gp_reports WHERE site=? AND at>?').bind(site, now - 86400000).first()).n >= 200) throw new HttpError(429, 'The inbox is full for today. Please try again tomorrow.');
+  await limit(env, 'gp:report', ip, 10);
+  const raw = typeof b.visitor === 'string' && /^[A-Za-z0-9-]{16,64}$/.test(b.visitor) ? b.visitor : '', vid = raw ? await sha(env.SALT + 'gp:' + site + ':' + raw) : '', info = reportInfo(b.info);
+  const todo = [env.DB.prepare('INSERT OR IGNORE INTO gp_reports (key,site,at,vid,kind,text,contact,info,pic) VALUES (?,?,?,?,?,?,?,?,?)').bind(key, site, now, vid, kind, text, reportText(b.contact, 80), JSON.stringify(info), img ? 1 : 0)];
+  if (img) todo.push(env.DB.prepare('INSERT OR IGNORE INTO gp_report_img (id,img) SELECT id,?2 FROM gp_reports WHERE key=?1').bind(key, img));
+  await env.DB.batch(todo);
+  const { id } = await find();
+  if (id % 20 === 0) await env.DB.batch([                               // only the newest 400 pictures are kept
+    env.DB.prepare('DELETE FROM gp_report_img WHERE id<=?').bind(id - 400), env.DB.prepare('UPDATE gp_reports SET pic=0 WHERE id<=?').bind(id - 400)]);
+  if ((await env.DB.prepare('SELECT COUNT(*) AS n FROM gp_reports WHERE site=? AND at>?').bind(site, now - 3600000).first()).n <= 10) tell(`${short}-${id} ${kind}${info.mile ? ` at mile ${info.mile}` : ''}: ${text.slice(0, 160) || 'no words'}${img ? ' (with picture)' : ''}`);
+  return { ok: true, id: short + '-' + id };
+}
+async function ownerReports(req, env, site, short, what, p, readBody) {
+  await ensureReports(env);
+  if (req.method === 'GET' && what === '') {
+    const [rows, open] = await env.DB.batch([
+      env.DB.prepare('SELECT id,at,vid,kind,text,contact,info,pic,state FROM gp_reports WHERE site=? ORDER BY id DESC LIMIT 200').bind(site),
+      env.DB.prepare("SELECT COUNT(*) AS n FROM gp_reports WHERE site=? AND state='open'").bind(site)]);
+    return { open: open.results[0].n, rows: rows.results.map(({ vid, ...r }) => ({ ...r, tag: vid.slice(0, 4), label: short + '-' + r.id })) };
+  }
+  if (req.method === 'GET' && what === 'image') { const r = await env.DB.prepare('SELECT i.img FROM gp_report_img i JOIN gp_reports r ON r.id=i.id WHERE i.id=? AND r.site=?').bind(parseInt(p.get('id'), 10) || 0, site).first(); return { img: r ? r.img : '' }; }
+  if (req.method === 'POST' && what === 'set') {
+    const b = await readBody(), id = Number.isInteger(b.id) ? b.id : 0;
+    if (!['open', 'fixed', 'delete'].includes(b.state)) throw new HttpError(400, 'What should happen to it?');
+    if (b.state === 'delete') await env.DB.batch([env.DB.prepare('DELETE FROM gp_report_img WHERE id IN (SELECT id FROM gp_reports WHERE id=? AND site=?)').bind(id, site), env.DB.prepare('DELETE FROM gp_reports WHERE id=? AND site=?').bind(id, site)]);
+    else await env.DB.prepare('UPDATE gp_reports SET state=? WHERE id=? AND site=?').bind(b.state, id, site).run();
+    return { ok: true };
+  }
+  throw new HttpError(404, 'Not found.');
+}
+
+// Reports from all four trail games end up as one alert, which opens the all-trails dashboard.
+const trailAlert = (env, message) => alertOwner(env, message, 'Trail report', 'https://tonyispht.github.io/AppalachianTrail/all-trails.html#reports');
+
 async function admin(req, env, parts) {
   const ip = await ipHash(req, env);
   if (!(await isAdmin(req, env))) {
@@ -599,6 +665,7 @@ async function admin(req, env, parts) {
     return json({ ok: true });
   }
   if (parts[0] === 'board') return adminBoard(env, req, parts);
+  if (parts[0] === 'reports' && parts.length <= 2) return json(await ownerReports(req, env, 'appalachian', 'AT', parts[1] || '', new URL(req.url).searchParams, () => readJson(req)));
   if (req.method === 'GET' && parts.length === 1 && parts[0] === 'dashboard') {
     const p = new URL(req.url).searchParams;
     return json(await dashboard(env, p.get('tz'), p.get('site')));
@@ -738,6 +805,8 @@ async function route(req, env, ctx) {
   const url = new URL(req.url);
   const parts = url.pathname.split('/').filter(Boolean);
   if (req.method === 'OPTIONS') return new Response(null, { status: 204, headers: CORS });
+  // The other trail games' workers ask for a phone alert through their service binding. No public request can carry this host name.
+  if (url.hostname === 'alert.internal') { const b = await readJson(req); return json({ ok: await trailAlert(env, reportText(b.message, 400)) }); }
   if (parts.length === 0) return Response.redirect(env.SITE_URL, 302);
   if (parts[0] === 'mcp') return mcp(req, env);
   if (parts[0] === 'img' && parts[1] && req.method === 'GET') return image(req, env, parts[1]);
@@ -753,6 +822,7 @@ async function route(req, env, ctx) {
     if (area === 'ping') await recordPing(req, env, body); else await recordEvent(req, env, body);
     return json({ ok: true });
   }
+  if (area === 'report' && req.method === 'POST') return json(await submitReport(req, env, 'appalachian', 'AT', await readJson(req), (m) => ctx.waitUntil(trailAlert(env, m))));
   if (area === 'board' && req.method === 'POST') return json(await submitBoard(req, env, await readJson(req)));
   if (area === 'board' && req.method === 'GET') return json(await readBoard(env, url.searchParams));
   if (area === 'facets' && req.method === 'GET') {
