@@ -719,6 +719,7 @@ function ensureDonors(env) {
     env.DB.prepare("CREATE TABLE IF NOT EXISTS gp_donors (id INTEGER PRIMARY KEY AUTOINCREMENT, eh TEXT UNIQUE, ch TEXT UNIQUE, name TEXT NOT NULL DEFAULT '', hint TEXT NOT NULL DEFAULT '', hand INTEGER NOT NULL DEFAULT 0, at INTEGER NOT NULL, state TEXT NOT NULL DEFAULT 'on')"),
     env.DB.prepare("CREATE TABLE IF NOT EXISTS gp_donor_pay (pid TEXT PRIMARY KEY, donor INTEGER NOT NULL, amount REAL NOT NULL DEFAULT 0, cur TEXT NOT NULL DEFAULT '', at INTEGER NOT NULL, back INTEGER NOT NULL DEFAULT 0)"),
     env.DB.prepare('CREATE TABLE IF NOT EXISTS gp_donor_keys (kh TEXT PRIMARY KEY, donor INTEGER NOT NULL, at INTEGER NOT NULL)'),
+    env.DB.prepare("CREATE TABLE IF NOT EXISTS gp_donor_hikes (donor INTEGER NOT NULL, site TEXT NOT NULL, cid TEXT NOT NULL, name TEXT NOT NULL DEFAULT '', mile REAL NOT NULL DEFAULT 0, at INTEGER NOT NULL, PRIMARY KEY (donor, site, cid))"),
     env.DB.prepare('CREATE TABLE IF NOT EXISTS gp_settings (k TEXT PRIMARY KEY, v TEXT NOT NULL)'),
   ]).catch((e) => { donorsReady = null; throw e; }));
 }
@@ -779,16 +780,23 @@ async function claimDonor(req, env, b) {
 async function checkDonor(env, b) {
   if (typeof b.key !== 'string' || !/^[0-9a-f]{48}$/.test(b.key)) return { ok: false };
   await ensureDonors(env);
-  return { ok: !!(await env.DB.prepare("SELECT 1 FROM gp_donor_keys k JOIN gp_donors d ON d.id=k.donor WHERE k.kh=? AND d.state='on'").bind(await keyHash(env, b.key)).first()) };
+  const d = await env.DB.prepare("SELECT d.id FROM gp_donor_keys k JOIN gp_donors d ON d.id=k.donor WHERE k.kh=? AND d.state='on'").bind(await keyHash(env, b.key)).first();
+  // the game says which hiker this donor plays, so the owner's dashboards can mark them (only the owner sees it). At most a few writes a day; the newest 20 hikers are kept
+  const w = b.who, name = w && typeof w === 'object' && typeof w.name === 'string' && w.name.trim() ? cleanName(w.name) : '';
+  if (d && name && ['appalachian', 'pct', 'cdt', 'florida'].includes(w.site) && typeof w.cid === 'string' && /^[A-Za-z0-9-]{12,64}$/.test(w.cid)) await env.DB.batch([
+    env.DB.prepare('INSERT INTO gp_donor_hikes (donor,site,cid,name,mile,at) VALUES (?,?,?,?,?,?) ON CONFLICT(donor,site,cid) DO UPDATE SET name=excluded.name, mile=excluded.mile, at=excluded.at WHERE excluded.name<>name OR excluded.at-at>216e5').bind(d.id, w.site, w.cid, name, Math.round(Math.min(Math.max(Number(w.mile) || 0, 0), 4000) * 10) / 10, Date.now()),
+    env.DB.prepare('DELETE FROM gp_donor_hikes WHERE donor=?1 AND at < (SELECT at FROM gp_donor_hikes WHERE donor=?1 ORDER BY at DESC LIMIT 1 OFFSET 19)').bind(d.id)]);
+  return { ok: !!d };
 }
 async function ownerDonors(req, env, what, readBody) {
   await ensureDonors(env);
   if (req.method === 'GET' && what === '') {
-    const [rows, st] = await env.DB.batch([
+    const [rows, st, hk] = await env.DB.batch([
       env.DB.prepare('SELECT d.id,d.name,d.hint,d.hand,d.at,d.state,(SELECT COUNT(*) FROM gp_donor_keys k WHERE k.donor=d.id) AS used,(SELECT COALESCE(SUM(amount),0) FROM gp_donor_pay p WHERE p.donor=d.id AND p.back=0) AS amount,(SELECT MAX(cur) FROM gp_donor_pay p WHERE p.donor=d.id) AS cur FROM gp_donors d ORDER BY d.id DESC LIMIT 300'),
-      env.DB.prepare("SELECT k, CASE WHEN k='bmc' THEN '1' ELSE v END AS v FROM gp_settings WHERE k LIKE 'bmc%'")]);          // the secret itself never leaves the server
+      env.DB.prepare("SELECT k, CASE WHEN k='bmc' THEN '1' ELSE v END AS v FROM gp_settings WHERE k LIKE 'bmc%'"),
+      env.DB.prepare('SELECT donor,site,cid,name,mile,at FROM gp_donor_hikes ORDER BY at DESC LIMIT 1000')]);          // the secret itself never leaves the server
     const s = Object.fromEntries(st.results.map((r) => [r.k, +r.v]));
-    return { linked: !!s.bmc, test: s.bmc_test || 0, live: s.bmc_live || 0, rows: rows.results };
+    return { linked: !!s.bmc, test: s.bmc_test || 0, live: s.bmc_live || 0, rows: rows.results.map((r) => ({ ...r, hikes: hk.results.filter((h) => h.donor === r.id).map(({ donor, ...h }) => h) })) };
   }
   if (req.method === 'POST' && what === 'set') {
     const b = await readBody(), id = Number.isInteger(b.id) ? b.id : 0, name = reportText(b.name, 40);
@@ -799,7 +807,7 @@ async function ownerDonors(req, env, what, readBody) {
       await env.DB.prepare('INSERT INTO gp_donors (ch,name,hint,hand,at) VALUES (?,?,?,1,?)').bind(await codeHash(env, c), name, 'code …' + c.slice(-4), Date.now()).run(); return { ok: true, code };
     }
     if (!id || !['on', 'off', 'delete'].includes(b.state)) throw new HttpError(400, 'What should happen?');
-    if (b.state === 'delete') await env.DB.batch([env.DB.prepare('DELETE FROM gp_donor_keys WHERE donor=?').bind(id), env.DB.prepare('DELETE FROM gp_donors WHERE id=?').bind(id)]);
+    if (b.state === 'delete') await env.DB.batch([env.DB.prepare('DELETE FROM gp_donor_keys WHERE donor=?').bind(id), env.DB.prepare('DELETE FROM gp_donor_hikes WHERE donor=?').bind(id), env.DB.prepare('DELETE FROM gp_donors WHERE id=?').bind(id)]);
     else await env.DB.prepare('UPDATE gp_donors SET state=? WHERE id=?').bind(b.state, id).run();
     return { ok: true };
   }
