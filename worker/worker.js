@@ -277,7 +277,7 @@ async function image(req, env, id) {
   });
 }
 
-const SITES = { showcase: 'AI Showcase', dirtroad: 'Dirt Road Drive', appalachian: 'Appalachian Trail' };
+const SITES = { showcase: 'AI Showcase', dirtroad: 'Dirt Road Drive', appalachian: 'Appalachian Trail', borntolive: 'Born To Live' };
 const VISIT_GAP = 30 * 60_000;
 const BOTS = /bot|crawl|spider|preview|facebookexternalhit|headless|lighthouse/i;
 
@@ -349,9 +349,9 @@ async function stats(env, tz, only) {
 // ---------- game play stats (owner dashboard) ----------
 // Games send a small ping every ~30 s while open (/api/ping) and a few named events (/api/event).
 // Only a salted hash of a random browser ID is kept: no IP address, no name, no location.
-const GAME_SITES = new Set(['appalachian']);
+const GAME_SITES = new Set(['appalachian', 'borntolive']);
 const ONLINE_MS = 2 * 60_000;
-const EVENT_KINDS = new Set(['start', 'resume', 'char', 'preset', 'finish', 'hospital', 'fall', 'lowfps']);
+const EVENT_KINDS = new Set(['start', 'resume', 'char', 'preset', 'finish', 'hospital', 'fall', 'lowfps', 'milestone']);
 const pick = (v, list) => (list.includes(v) ? v : '');
 let statsReady = null;
 // The tables create themselves the first time they are needed, so no SQL has to be run by hand.
@@ -378,7 +378,7 @@ async function recordPing(req, env, b) {
   const known = await env.DB.prepare('SELECT last_at, q, mode FROM gp_sessions WHERE sid=?').bind(sid).first();
   if (!known) { try { await limit(env, 'gp:new', await ipHash(req, env), 60); } catch (e) { if (e instanceof HttpError) return; throw e; } }
   const vid = await sha(env.SALT + 'gp:' + site + ':' + raw);
-  const device = pick(b.device, ['phone', 'tablet', 'desktop']), q = pick(b.q, ['low', 'med', 'high', 'ultra']), mode = pick(b.mode, ['peaceful', 'challenge']);
+  const device = pick(b.device, ['phone', 'tablet', 'desktop']), q = pick(b.q, ['low', 'med', 'high', 'ultra']), mode = pick(b.mode, ['peaceful', 'challenge', 'creator', 'jungle', 'lounge', 'town', 'home', 'work']);
   // The games say hello every 30 s. Writing every second one is enough: a player counts as online for 2 minutes.
   if (known && now - known.last_at < 45_000 && known.q === q && known.mode === mode) return;
   const mile = Math.min(Math.max(Number(b.mile) || 0, 0), 2200);
