@@ -802,6 +802,14 @@ async function claimDonor(req, env, b) {
     env.DB.prepare('DELETE FROM gp_donor_keys WHERE donor=?1 AND kh NOT IN (SELECT kh FROM gp_donor_keys WHERE donor=?1 ORDER BY at DESC LIMIT 6)').bind(d.id)]);      // six browsers each, so one email cannot serve the whole internet
   return { ok: true, key };
 }
+// Public totals for the Trailhead page (GET /api/trails/donations): sums only, never a name, a hint or a single amount. Kept for ten minutes.
+async function donationTotals(env) {
+  await ensureDonors(env);
+  return remember(env, 'trails-donations', 10 * MIN, '', '', async (all) => {
+    const [[p]] = await all(env.DB.prepare("SELECT COUNT(*) AS count, COUNT(DISTINCT donor) AS people, COALESCE(SUM(amount),0) AS total, COALESCE(MAX(cur),'USD') AS currency FROM gp_donor_pay WHERE back=0 AND cur='USD'"));
+    return p;
+  });
+}
 async function checkDonor(env, b) {
   if (typeof b.key !== 'string' || !/^[0-9a-f]{48}$/.test(b.key)) return { ok: false };
   await ensureDonors(env);
@@ -1014,6 +1022,7 @@ async function route(req, env, ctx) {
   if (area === 'report' && req.method === 'POST' && id === 'answers') return json(await reportAnswers(env, 'appalachian', 'AT', await readJson(req)));
   if (area === 'report' && req.method === 'POST') return json(await submitReport(req, env, 'appalachian', 'AT', await readJson(req), (m) => ctx.waitUntil(trailAlert(env, m))));
   if (area === 'board' && req.method === 'POST') return json(await submitBoard(req, env, await readJson(req)));
+  if (area === 'trails' && id === 'donations' && req.method === 'GET') return json(await donationTotals(env));
   if (area === 'board' && req.method === 'GET') return json(await readBoard(env, url.searchParams));
   if (area === 'facets' && req.method === 'GET') {
     const group = (col) => env.DB.prepare(`SELECT ${col} AS name, COUNT(*) AS n FROM projects WHERE status='approved' GROUP BY ${col} ORDER BY n DESC, name`).all();
