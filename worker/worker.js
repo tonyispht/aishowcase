@@ -606,12 +606,13 @@ const ON_FOOT = `(CASE WHEN json_extract(stats,'$.hiked') IS NULL OR ${HIKED} >=
 async function readBoard(env, p) {
   const site = GAME_SITES.has(p.get('site')) ? p.get('site') : 'appalachian';
   await ensureBoard(env);
-  const tab = pick(p.get('tab'), ['furthest', 'fastest', 'falls']) || 'furthest';
+  const tab = pick(p.get('tab'), ['furthest', 'fastest', 'thru', 'fkt', 'falls']) || 'furthest';
+  const race = tab === 'fastest' || tab === 'thru' || tab === 'fkt';   // finishers by time: thru = ordinary hikers, fkt = record attempts, fastest = both (games not refreshed yet)
   const mode = pick(p.get('mode'), ['peaceful', 'challenge']);
   const me = /^[A-Za-z0-9-]{12,64}$/.test(p.get('me') || '') ? p.get('me') : '';
   const limitN = Math.min(Math.max(parseInt(p.get('limit') || '50', 10) || 50, 1), 100);
-  const where = "site=?1 AND removed=0 AND hidden=0" + (mode ? ' AND mode=?2' : '') + (tab === 'fastest' ? ` AND finished=1 AND ${ON_FOOT}>=2190` : '');
-  const order = tab === 'fastest' ? 'hrs ASC, updated_at ASC' : tab === 'falls' ? "CAST(json_extract(stats,'$.falls') AS REAL) DESC, mile DESC" : 'mile DESC, finished DESC, days ASC, first_at ASC';
+  const where = "site=?1 AND removed=0 AND hidden=0" + (mode ? ' AND mode=?2' : '') + (race ? ` AND finished=1 AND ${ON_FOOT}>=2190` : '') + (tab === 'fkt' ? " AND type='fkt'" : tab === 'thru' ? " AND type<>'fkt'" : '');
+  const order = race ? 'hrs ASC, updated_at ASC' : tab === 'falls' ? "CAST(json_extract(stats,'$.falls') AS REAL) DESC, mile DESC" : 'mile DESC, finished DESC, days ASC, first_at ASC';
   const bind = mode ? [site, mode] : [site];
   const cols = `cid,name,${ON_FOOT} AS mile,days,hrs,mode,route,type,(finished=1 AND ${ON_FOOT}>=2190) AS finished,stats,updated_at`;
   const rows = (await env.DB.prepare(`SELECT ${cols} FROM gp_board WHERE ${where} ORDER BY ${order} LIMIT ${limitN}`).bind(...bind).all()).results;
@@ -621,9 +622,9 @@ async function readBoard(env, p) {
   let mine = null;
   if (me) {
     const r = await env.DB.prepare(`SELECT ${cols} FROM gp_board WHERE cid=?1 AND site=?2 AND removed=0 AND hidden=0`).bind(me, site).first();
-    if (r && (!mode || r.mode === mode) && (tab !== 'fastest' || r.finished)) {
+    if (r && (!mode || r.mode === mode) && (!race || (r.finished && (tab === 'fastest' || (r.type === 'fkt') === (tab === 'fkt'))))) {
       let ahead;
-      if (tab === 'fastest') ahead = (await env.DB.prepare(`SELECT COUNT(*) AS n FROM gp_board WHERE ${where} AND hrs<?${bind.length + 1}`).bind(...bind, r.hrs).first()).n;
+      if (race) ahead = (await env.DB.prepare(`SELECT COUNT(*) AS n FROM gp_board WHERE ${where} AND hrs<?${bind.length + 1}`).bind(...bind, r.hrs).first()).n;
       else if (tab === 'falls') ahead = (await env.DB.prepare(`SELECT COUNT(*) AS n FROM gp_board WHERE ${where} AND CAST(json_extract(stats,'$.falls') AS REAL)>?${bind.length + 1}`).bind(...bind, JSON.parse(r.stats).falls || 0).first()).n;
       else ahead = (await env.DB.prepare(`SELECT COUNT(*) AS n FROM gp_board WHERE ${where} AND ${ON_FOOT}>?${bind.length + 1}`).bind(...bind, r.mile).first()).n;
       mine = shape(r, ahead + 1);
