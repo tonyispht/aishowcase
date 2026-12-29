@@ -555,7 +555,7 @@ function cleanName(raw) {
   if (n.length < 1 || rudeName(n)) n = 'Anonymous Hiker';
   return n;
 }
-const STAT_KEYS = ['hiked', 'up', 'down', 'nights', 'meals', 'shelters', 'falls', 'hospital', 'drinks', 'noRush', 'privies', 'catholes', 'offMi', 'yellow', 'aqua', 'walkH', 'pos', 'sec', 'selfies', 'tunes', 'noro', 'zero', 'raids', 'hangs'];
+const STAT_KEYS = ['hiked', 'up', 'down', 'nights', 'meals', 'shelters', 'falls', 'hospital', 'drinks', 'noRush', 'privies', 'catholes', 'offMi', 'yellow', 'aqua', 'walkH', 'pos', 'sec', 'selfies', 'tunes', 'noro', 'zero', 'raids', 'hangs', 'bw', 'bw0', 'bwLo', 'bwHi'];
 function cleanStats(s) {
   const out = {};
   if (!s || typeof s !== 'object') return out;
@@ -657,7 +657,11 @@ function ensureReports(env) {
     env.DB.prepare("CREATE TABLE IF NOT EXISTS gp_reports (id INTEGER PRIMARY KEY AUTOINCREMENT, key TEXT NOT NULL UNIQUE, site TEXT NOT NULL, at INTEGER NOT NULL, vid TEXT NOT NULL DEFAULT '', kind TEXT NOT NULL, text TEXT NOT NULL, contact TEXT NOT NULL DEFAULT '', info TEXT NOT NULL DEFAULT '{}', pic INTEGER NOT NULL DEFAULT 0, state TEXT NOT NULL DEFAULT 'open')"),
     env.DB.prepare('CREATE TABLE IF NOT EXISTS gp_report_img (id INTEGER PRIMARY KEY, img TEXT NOT NULL)'),
     env.DB.prepare('CREATE INDEX IF NOT EXISTS idx_gp_reports ON gp_reports(site, at)'),
-  ]).catch((e) => { reportsReady = null; throw e; }));
+    env.DB.prepare('CREATE INDEX IF NOT EXISTS idx_gp_reports_vid ON gp_reports(vid)'),
+  ]).then(async () => {                                                  // the owner's answer (2026-12-29)
+    const has = new Set((await env.DB.prepare('PRAGMA table_info(gp_reports)').all()).results.map((c) => c.name));
+    for (const [c, t] of [['reply', "TEXT NOT NULL DEFAULT ''"], ['reply_at', 'INTEGER NOT NULL DEFAULT 0'], ['seen_at', 'INTEGER NOT NULL DEFAULT 0']]) if (!has.has(c)) await env.DB.prepare(`ALTER TABLE gp_reports ADD COLUMN ${c} ${t}`).run().catch((e) => { if (!/duplicate column/i.test(String(e))) throw e; });
+  }).catch((e) => { reportsReady = null; throw e; }));
 }
 const reportText = (v, n) => (typeof v === 'string' ? v.replace(/[\u0000-\u0009\u000b-\u001f\u007f]+/g, ' ').trim().slice(0, n) : '');
 function reportInfo(d) {
@@ -691,15 +695,29 @@ async function submitReport(req, env, site, short, b, tell) {
   if ((await env.DB.prepare('SELECT COUNT(*) AS n FROM gp_reports WHERE site=? AND at>?').bind(site, now - 3600000).first()).n <= 10) tell(`${short}-${id} ${kind}${info.mile ? ` at mile ${info.mile}` : ''}: ${text.slice(0, 160) || 'no words'}${img ? ' (with picture)' : ''}`);
   return { ok: true, id: short + '-' + id };
 }
+// POST /api/report/answers { visitor, seen: [ids] } = this browser's own reports with the owner's answers; `seen` = answers the player has read
+async function reportAnswers(env, site, short, b) {
+  if (typeof b.visitor !== 'string' || !/^[A-Za-z0-9-]{16,64}$/.test(b.visitor)) return { rows: [] };
+  await ensureReports(env); const vid = await sha(env.SALT + 'gp:' + site + ':' + b.visitor), seen = Array.isArray(b.seen) ? b.seen.filter(Number.isInteger).slice(0, 10) : [];
+  if (seen.length) await env.DB.batch(seen.map((id) => env.DB.prepare("UPDATE gp_reports SET seen_at=? WHERE id=? AND vid=? AND site=? AND reply!='' AND seen_at=0").bind(Date.now(), id, vid, site)));
+  const { results } = await env.DB.prepare('SELECT id,at,text,state,reply,reply_at,seen_at FROM gp_reports WHERE vid=? AND site=? ORDER BY id DESC LIMIT 10').bind(vid, site).all();
+  return { rows: results.map((r) => ({ id: r.id, label: short + '-' + r.id, at: r.at, text: r.text.slice(0, 400), state: r.state, reply: r.reply, seen: r.seen_at ? 1 : 0 })) };
+}
 async function ownerReports(req, env, site, short, what, p, readBody) {
   await ensureReports(env);
   if (req.method === 'GET' && what === '') {
     const [rows, open] = await env.DB.batch([
-      env.DB.prepare('SELECT id,at,vid,kind,text,contact,info,pic,state FROM gp_reports WHERE site=? ORDER BY id DESC LIMIT 200').bind(site),
+      env.DB.prepare('SELECT id,at,vid,kind,text,contact,info,pic,state,reply,reply_at,seen_at FROM gp_reports WHERE site=? ORDER BY id DESC LIMIT 200').bind(site),
       env.DB.prepare("SELECT COUNT(*) AS n FROM gp_reports WHERE site=? AND state='open'").bind(site)]);
     return { open: open.results[0].n, rows: rows.results.map(({ vid, ...r }) => ({ ...r, tag: vid.slice(0, 4), label: short + '-' + r.id })) };
   }
   if (req.method === 'GET' && what === 'image') { const r = await env.DB.prepare('SELECT i.img FROM gp_report_img i JOIN gp_reports r ON r.id=i.id WHERE i.id=? AND r.site=?').bind(parseInt(p.get('id'), 10) || 0, site).first(); return { img: r ? r.img : '' }; }
+  if (req.method === 'POST' && what === 'reply') {                      // { id, text, fixed }: the player reads it in the game. An empty text takes it back
+    const b = await readBody(), id = Number.isInteger(b.id) ? b.id : 0, text = reportText(b.text, 1500), row = await env.DB.prepare('SELECT vid FROM gp_reports WHERE id=? AND site=?').bind(id, site).first();
+    if (!row) throw new HttpError(404, 'That report is gone.'); if (text && !row.vid) throw new HttpError(400, 'This report came without a browser number, so an answer cannot find its way. Use their email if they left one.');
+    await env.DB.prepare("UPDATE gp_reports SET reply=?, reply_at=?, seen_at=0, state=CASE WHEN ? THEN 'fixed' ELSE state END WHERE id=? AND site=?").bind(text, text ? Date.now() : 0, b.fixed === true ? 1 : 0, id, site).run();
+    return { ok: true };
+  }
   if (req.method === 'POST' && what === 'set') {
     const b = await readBody(), id = Number.isInteger(b.id) ? b.id : 0;
     if (!['open', 'fixed', 'delete'].includes(b.state)) throw new HttpError(400, 'What should happen to it?');
@@ -992,6 +1010,7 @@ async function route(req, env, ctx) {
   }
   if (area === 'bmc' && req.method === 'POST') return json(await coffeeHook(req, env, (m) => ctx.waitUntil(alertOwner(env, m, 'New donation', 'https://tonyispht.github.io/AppalachianTrail/all-trails.html#donors'))));
   if (area === 'donor' && req.method === 'POST') return json(id === 'check' ? await checkDonor(env, await readJson(req)) : await claimDonor(req, env, await readJson(req)));
+  if (area === 'report' && req.method === 'POST' && id === 'answers') return json(await reportAnswers(env, 'appalachian', 'AT', await readJson(req)));
   if (area === 'report' && req.method === 'POST') return json(await submitReport(req, env, 'appalachian', 'AT', await readJson(req), (m) => ctx.waitUntil(trailAlert(env, m))));
   if (area === 'board' && req.method === 'POST') return json(await submitBoard(req, env, await readJson(req)));
   if (area === 'board' && req.method === 'GET') return json(await readBoard(env, url.searchParams));
