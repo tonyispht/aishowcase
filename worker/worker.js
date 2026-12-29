@@ -384,7 +384,7 @@ async function recordPing(req, env, b) {
   const mile = Math.min(Math.max(Number(b.mile) || 0, 0), 2200);
   await env.DB.prepare(
     'INSERT INTO gp_sessions (sid,site,vid,first_at,last_at,device,q,mode,mile) VALUES (?1,?2,?3,?4,?4,?5,?6,?7,?8) ' +
-    'ON CONFLICT(sid) DO UPDATE SET last_at=?4, q=?6, mode=?7, mile=MAX(mile,?8), pings=pings+1 WHERE ?4-last_at>=5000'
+    'ON CONFLICT(sid) DO UPDATE SET last_at=?4, q=?6, mode=?7, mile=CASE WHEN ?8>0 THEN ?8 ELSE mile END, pings=pings+1 WHERE ?4-last_at>=5000'
   ).bind(sid, site, vid, now, device, q, mode, mile).run();
 }
 
@@ -392,7 +392,7 @@ async function recordPing(req, env, b) {
 function cleanData(d) {
   const out = {};
   if (!d || typeof d !== 'object' || Array.isArray(d)) return out;
-  for (const [k, v] of Object.entries(d).slice(0, 14)) {
+  for (const [k, v] of Object.entries(d).slice(0, 22)) {
     if (!/^[a-z][A-Za-z0-9_]{0,15}$/.test(k)) continue;
     if (typeof v === 'number' && Number.isFinite(v)) out[k] = Math.round(v * 100) / 100;
     else if (typeof v === 'boolean') out[k] = v;
@@ -441,6 +441,8 @@ async function recordEvent(req, env, b) {
   await env.DB.prepare('INSERT INTO gp_events (site,at,sid,kind,data) VALUES (?,?,?,?,?)').bind(site, Date.now(), sid, b.kind, data).run();
 }
 
+// Time really played: a stored ping is about a minute of play, so a phone tab that slept overnight does not count as a day of play.
+const PLAY = 'MIN(last_at-first_at, pings*75000)', playMs = (r) => Math.min(r.last_at - r.first_at, (r.pings || 1) * 75_000);
 async function dashboard(env, tz, only) {
   const site = GAME_SITES.has(only) ? only : 'appalachian';
   await ensureStats(env);
@@ -452,21 +454,21 @@ async function dashboard(env, tz, only) {
   const count = (rows, key) => {
     const m = new Map();
     for (const r of rows) { let d; try { d = JSON.parse(r.data); } catch { continue; } const v = d[key]; if (v === undefined || v === '') continue; m.set(String(v), (m.get(String(v)) || 0) + 1); }
-    return [...m].map(([name, n]) => ({ name, n })).sort((x, y) => y.n - x.n).slice(0, 8);
+    return [...m].map(([name, n]) => ({ name, n })).sort((x, y) => y.n - x.n).slice(0, 12);
   };
   const [onlineRows, last] = await Promise.all([
-    q('SELECT sid, vid, device, q, mode, mile, first_at, last_at FROM gp_sessions WHERE site=?1 AND last_at>?2 ORDER BY first_at DESC LIMIT 60', site, now - ONLINE_MS).all(),
+    q('SELECT sid, vid, device, q, mode, mile, first_at, last_at, pings FROM gp_sessions WHERE site=?1 AND last_at>?2 ORDER BY first_at DESC LIMIT 60', site, now - ONLINE_MS).all(),
     q('SELECT MAX(n) AS n FROM gp_events').first(),
   ]);
   // Who is on is read every time. The rest comes from remember(): today's play every 2 minutes, the activity list when something happened, history every 10.
   const [todayPlay, recentHikers, long, visits] = await Promise.all([
     remember(env, `today:${site}`, 2 * MIN, today, 0, async (all) => {
-      const [rows] = await all(q('SELECT vid, first_at, last_at FROM gp_sessions WHERE site=?1 AND last_at>=?2 LIMIT 20000', site, today));
-      const mine = rows.filter((r) => r.first_at >= today), long = mine.map((r) => r.last_at - r.first_at).filter((ms) => ms > 0);
+      const [rows] = await all(q('SELECT vid, first_at, last_at, pings FROM gp_sessions WHERE site=?1 AND last_at>=?2 LIMIT 20000', site, today));
+      const mine = rows.filter((r) => r.first_at >= today), long = mine.map(playMs).filter((ms) => ms > 0);
       // people on at the same moment, in 10-minute steps since the owner's midnight
       const steps = Math.max(1, Math.ceil((now - today) / STEP)), series = new Array(steps).fill(0);
       for (const s of rows) {
-        const a = Math.max(0, Math.floor((s.first_at - today) / STEP)), z = Math.min(steps - 1, Math.floor((s.last_at + 60_000 - today) / STEP));
+        const a = Math.max(0, Math.floor((Math.max(s.first_at, s.last_at - playMs(s)) - today) / STEP)), z = Math.min(steps - 1, Math.floor((s.last_at + 60_000 - today) / STEP));
         for (let i = a; i <= z; i++) series[i]++;
       }
       return { series, day: { sessions: mine.length, players: new Set(mine.map((r) => r.vid)).size, avg_ms: long.length ? long.reduce((a, b) => a + b, 0) / long.length : 0, max_ms: long.reduce((a, b) => Math.max(a, b), 0) } };
@@ -474,14 +476,18 @@ async function dashboard(env, tz, only) {
     // the + keeps SQLite on the newest-first order, so it stops after 60 rows instead of sorting them all
     remember(env, `feed:${site}`, 2 * MIN, today, last.n || 0, async (all) => withHikers(env, (await all(q('SELECT e.at, e.kind, e.data, s.vid, s.device, s.q, s.mode, s.mile, s.first_at, s.last_at FROM gp_events e LEFT JOIN gp_sessions s ON s.sid=e.sid WHERE +e.site=?1 ORDER BY e.n DESC LIMIT 60', site)))[0])),
     // one pass over the sessions and one over the events, added up here, instead of a pass for every table on the page
-    remember(env, `play:${site}`, 10 * MIN, today, 0, async (all) => {
-      const [[t], daily, mix, evs, chars, starts] = await all(
-        q(`SELECT ${[['w', 'first_at>=?2'], ['m', 'first_at>=?3'], ['e', '1']].map(([k, c]) => `COUNT(CASE WHEN ${c} THEN 1 END) AS ${k}s, COUNT(DISTINCT CASE WHEN ${c} THEN vid END) AS ${k}p, COALESCE(AVG(CASE WHEN ${c} AND last_at>first_at THEN last_at-first_at END),0) AS ${k}v, COALESCE(MAX(CASE WHEN ${c} THEN last_at-first_at END),0) AS ${k}x`).join(', ')} FROM gp_sessions WHERE site=?1`, site, week, month),
+    remember(env, `play2:${site}`, 10 * MIN, today, 0, async (all) => {
+      await ensureBoard(env);
+      const [[t], daily, mix, evs, chars, starts, marks, far] = await all(
+        q(`SELECT ${[['w', 'first_at>=?2'], ['m', 'first_at>=?3'], ['e', '1']].map(([k, c]) => `COUNT(CASE WHEN ${c} THEN 1 END) AS ${k}s, COUNT(DISTINCT CASE WHEN ${c} THEN vid END) AS ${k}p, COALESCE(AVG(CASE WHEN ${c} AND last_at>first_at THEN ${PLAY} END),0) AS ${k}v, COALESCE(MAX(CASE WHEN ${c} THEN ${PLAY} END),0) AS ${k}x`).join(', ')} FROM gp_sessions WHERE site=?1`, site, week, month),
         q('SELECT CAST((first_at-?2)/86400000 AS INTEGER) AS d, COUNT(*) AS sessions, COUNT(DISTINCT vid) AS players FROM gp_sessions WHERE site=?1 AND first_at>=?2 GROUP BY d', site, first),
-        q('SELECT device, q, mode, first_at>=?2 AS lately, CASE WHEN mile>0.5 THEN CAST(mile/100 AS INTEGER) ELSE -1 END AS b, COUNT(*) AS n FROM gp_sessions WHERE site=?1 GROUP BY 1,2,3,4,5', site, month),
+        q('SELECT device, q, mode, first_at>=?2 AS lately, COUNT(*) AS n FROM gp_sessions WHERE site=?1 GROUP BY 1,2,3,4', site, month),
         q('SELECT kind, CASE WHEN at>=?2 THEN CAST((at-?2)/86400000 AS INTEGER) ELSE -1 END AS d, COUNT(*) AS n FROM gp_events WHERE site=?1 GROUP BY kind, d', site, month),
         q("SELECT data FROM gp_events WHERE site=?1 AND kind='char' AND at>=?2 ORDER BY n DESC LIMIT 1500", site, month),
-        q("SELECT data FROM gp_events WHERE site=?1 AND kind='start' AND at>=?2 ORDER BY n DESC LIMIT 1500", site, month));
+        q("SELECT data FROM gp_events WHERE site=?1 AND kind='start' AND at>=?2 ORDER BY n DESC LIMIT 1500", site, month),
+        q("SELECT data FROM gp_events WHERE site=?1 AND kind='milestone' AND at>=?2 ORDER BY n DESC LIMIT 1500", site, month),
+        // how far people get: one count per hiker, by the miles they have made on foot
+        q('SELECT CAST(mile/100 AS INTEGER) AS b, COUNT(*) AS n FROM gp_board WHERE site=?1 AND removed=0 GROUP BY 1', site));
       const span3 = (k) => ({ sessions: t[k + 's'], players: t[k + 'p'], avg_ms: t[k + 'v'], max_ms: t[k + 'x'] });
       const add = (rows, key) => { const m = new Map(); for (const r of rows) if (r[key] !== '') m.set(r[key], (m.get(r[key]) || 0) + r.n); return [...m].map(([name, n]) => ({ name, n })).sort((x, y) => y.n - x.n || (x.name < y.name ? -1 : 1)); };
       const lately = mix.filter((r) => r.lately), kinds = {}, evByDay = {};
@@ -491,9 +497,9 @@ async function dashboard(env, tz, only) {
         if (e.d >= 16) (evByDay[e.kind] ||= {})[e.d - 16] = e.n;
       }
       const tally = (rows, keys) => Object.fromEntries(keys.map((k) => [k, count(rows, k)]));
-      return { week: span3('w'), month: span3('m'), all: span3('e'), daily, kinds, evByDay, progress: add(mix.filter((r) => r.b >= 0), 'b'),
+      return { week: span3('w'), month: span3('m'), all: span3('e'), daily, kinds, evByDay, progress: add(far, 'b'),
         devices: add(lately, 'device'), quality: add(lately, 'q'), modes: add(lately, 'mode'),
-        chars: tally(chars, ['sex', 'age', 'size', 'hair', 'beard', 'top', 'hat']), starts: tally(starts, ['mode', 'type', 'route', 'preset', 'dog']) };
+        chars: tally(chars, ['sex', 'age', 'size', 'hair', 'beard', 'top', 'hat']), starts: tally(starts, ['mode', 'type', 'route', 'preset', 'dog', 'pack', 'tent', 'sec']), marks: tally(marks, ['what', 'to']) };
     }),
     stats(env, tz, site),
   ]);
@@ -506,12 +512,12 @@ async function dashboard(env, tz, only) {
   const buckets100 = Array.from({ length: 22 }, (_, i) => ({ from: i * 100, n: long.progress.find((p) => p.name === i)?.n || 0 }));
   const onlineHikers = await withHikers(env, onlineRows.results);
   return {
-    now, today: today, online: onlineHikers.map((s) => ({ ...s, mins: Math.max(0, Math.round((now - s.first_at) / 60_000)) })),
+    now, today: today, online: onlineHikers.map((s) => ({ ...s, mins: Math.max(0, Math.round((now - Math.max(s.first_at, s.last_at - playMs(s))) / 60_000)) })),
     peak: Math.max(0, ...series), series, step: STEP,
     spans: { today: todayPlay.day, week: long.week, month: long.month, all: long.all }, kinds, days, progress: buckets100,
     devices: long.devices, quality: long.quality, modes: long.modes,
     chars: { total: kinds.char?.total || 0, ...long.chars },
-    starts: long.starts,
+    starts: long.starts, marks: long.marks,
     recent: recentHikers, visits,
   };
 }
@@ -549,7 +555,7 @@ function cleanName(raw) {
   if (n.length < 1 || rudeName(n)) n = 'Anonymous Hiker';
   return n;
 }
-const STAT_KEYS = ['hiked', 'up', 'down', 'nights', 'meals', 'shelters', 'falls', 'hospital', 'drinks', 'noRush', 'privies', 'catholes', 'offMi', 'yellow', 'aqua', 'walkH'];
+const STAT_KEYS = ['hiked', 'up', 'down', 'nights', 'meals', 'shelters', 'falls', 'hospital', 'drinks', 'noRush', 'privies', 'catholes', 'offMi', 'yellow', 'aqua', 'walkH', 'pos', 'sec', 'selfies', 'tunes', 'noro', 'zero', 'raids', 'hangs'];
 function cleanStats(s) {
   const out = {};
   if (!s || typeof s !== 'object') return out;
