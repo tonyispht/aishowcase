@@ -702,13 +702,14 @@ async function reportAnswers(env, site, short, b) {
   await ensureReports(env); const vid = await sha(env.SALT + 'gp:' + site + ':' + b.visitor), seen = Array.isArray(b.seen) ? b.seen.filter(Number.isInteger).slice(0, 10) : [];
   if (seen.length) await env.DB.batch(seen.map((id) => env.DB.prepare("UPDATE gp_reports SET seen_at=? WHERE id=? AND vid=? AND site=? AND reply!='' AND seen_at=0").bind(Date.now(), id, vid, site)));
   const { results } = await env.DB.prepare('SELECT id,at,text,state,reply,reply_at,seen_at FROM gp_reports WHERE vid=? AND site=? ORDER BY id DESC LIMIT 10').bind(vid, site).all();
-  return { rows: results.map((r) => ({ id: r.id, label: short + '-' + r.id, at: r.at, text: r.text.slice(0, 400), state: r.state, reply: r.reply, seen: r.seen_at ? 1 : 0 })) };
+  const mine = await env.DB.prepare('SELECT COUNT(*) AS n FROM gp_reports WHERE vid=? AND site=?').bind(vid, site).first();          // for the badge of honor
+  return { total: mine.n, rows: results.map((r) => ({ id: r.id, label: short + '-' + r.id, at: r.at, text: r.text.slice(0, 400), state: r.state, reply: r.reply, seen: r.seen_at ? 1 : 0 })) };
 }
 async function ownerReports(req, env, site, short, what, p, readBody) {
   await ensureReports(env);
   if (req.method === 'GET' && what === '') {
     const [rows, open] = await env.DB.batch([
-      env.DB.prepare('SELECT id,at,vid,kind,text,contact,info,pic,state,reply,reply_at,seen_at FROM gp_reports WHERE site=? ORDER BY id DESC LIMIT 200').bind(site),
+      env.DB.prepare('SELECT id,at,vid,kind,text,contact,info,pic,state,reply,reply_at,seen_at,(SELECT COUNT(*) FROM gp_reports q WHERE q.vid=gp_reports.vid AND q.site=gp_reports.site AND q.vid<>\'\') AS sent FROM gp_reports WHERE site=? ORDER BY id DESC LIMIT 200').bind(site),
       env.DB.prepare("SELECT COUNT(*) AS n FROM gp_reports WHERE site=? AND state='open'").bind(site)]);
     return { open: open.results[0].n, rows: rows.results.map(({ vid, ...r }) => ({ ...r, tag: vid.slice(0, 4), label: short + '-' + r.id })) };
   }
