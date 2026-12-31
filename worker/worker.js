@@ -709,7 +709,7 @@ async function ownerReports(req, env, site, short, what, p, readBody) {
   await ensureReports(env);
   if (req.method === 'GET' && what === '') {
     const [rows, open] = await env.DB.batch([
-      env.DB.prepare('SELECT id,at,vid,kind,text,contact,info,pic,state,reply,reply_at,seen_at,(SELECT COUNT(*) FROM gp_reports q WHERE q.vid=gp_reports.vid AND q.site=gp_reports.site AND q.vid<>\'\') AS sent FROM gp_reports WHERE site=? ORDER BY id DESC LIMIT 200').bind(site),
+      env.DB.prepare('SELECT id,at,vid,kind,text,contact,info,pic,state,reply,reply_at,seen_at,(SELECT COUNT(*) FROM gp_reports q WHERE q.vid=gp_reports.vid AND q.site=gp_reports.site AND LENGTH(q.vid)>0) AS sent FROM gp_reports WHERE site=? ORDER BY id DESC LIMIT 200').bind(site),
       env.DB.prepare("SELECT COUNT(*) AS n FROM gp_reports WHERE site=? AND state='open'").bind(site)]);
     return { open: open.results[0].n, rows: rows.results.map(({ vid, ...r }) => ({ ...r, tag: vid.slice(0, 4), label: short + '-' + r.id })) };
   }
