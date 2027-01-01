@@ -31,10 +31,10 @@ async function isAdmin(req, env) {
 const MIN = 60_000, SPEND = 150_000;
 let saverReady = null;
 function ensureSaver(env) {
-  return (saverReady ||= env.DB.batch([
+  return (saverReady || env.DB.batch([
     env.DB.prepare('CREATE TABLE IF NOT EXISTS gp_limits (k TEXT PRIMARY KEY, day INTEGER NOT NULL, n INTEGER NOT NULL) WITHOUT ROWID'),
     env.DB.prepare('CREATE TABLE IF NOT EXISTS gp_cache (k TEXT PRIMARY KEY, at INTEGER NOT NULL, day INTEGER NOT NULL, spent INTEGER NOT NULL, v TEXT NOT NULL) WITHOUT ROWID'),
-  ]).catch((e) => { saverReady = null; throw e; }));
+  ]).then(() => { saverReady = true; }));
 }
 // Counts the attempt and rejects it if this visitor is over the limit for the day (days start at midnight UTC).
 async function limit(env, kind, ip, max) {
@@ -357,13 +357,13 @@ let statsReady = null;
 // The tables create themselves the first time they are needed, so no SQL has to be run by hand.
 function ensureStats(env) {
   if (!statsReady) {
-    statsReady = env.DB.batch([
+    return env.DB.batch([
       env.DB.prepare("CREATE TABLE IF NOT EXISTS gp_sessions (sid TEXT PRIMARY KEY, site TEXT NOT NULL, vid TEXT NOT NULL, first_at INTEGER NOT NULL, last_at INTEGER NOT NULL, device TEXT NOT NULL DEFAULT '', q TEXT NOT NULL DEFAULT '', mode TEXT NOT NULL DEFAULT '', mile REAL NOT NULL DEFAULT 0, pings INTEGER NOT NULL DEFAULT 1)"),
       env.DB.prepare('CREATE INDEX IF NOT EXISTS idx_gp_sessions_last ON gp_sessions(site, last_at)'),
       env.DB.prepare('CREATE INDEX IF NOT EXISTS idx_gp_sessions_first ON gp_sessions(site, first_at)'),
       env.DB.prepare("CREATE TABLE IF NOT EXISTS gp_events (n INTEGER PRIMARY KEY AUTOINCREMENT, site TEXT NOT NULL, at INTEGER NOT NULL, sid TEXT NOT NULL, kind TEXT NOT NULL, data TEXT NOT NULL DEFAULT '{}')"),
       env.DB.prepare('CREATE INDEX IF NOT EXISTS idx_gp_events ON gp_events(site, kind, at)'),
-    ]).catch((e) => { statsReady = null; throw e; });
+    ]).then(() => { statsReady = true; });
   }
   return statsReady;
 }
@@ -528,11 +528,11 @@ async function dashboard(env, tz, only) {
 let boardReady = null;
 function ensureBoard(env) {
   if (!boardReady) {
-    boardReady = env.DB.batch([
+    return env.DB.batch([
       env.DB.prepare("CREATE TABLE IF NOT EXISTS gp_board (cid TEXT PRIMARY KEY, site TEXT NOT NULL, vid TEXT NOT NULL, name TEXT NOT NULL, mile REAL NOT NULL DEFAULT 0, days INTEGER NOT NULL DEFAULT 0, hrs REAL NOT NULL DEFAULT 0, mode TEXT NOT NULL DEFAULT '', route TEXT NOT NULL DEFAULT '', type TEXT NOT NULL DEFAULT '', finished INTEGER NOT NULL DEFAULT 0, stats TEXT NOT NULL DEFAULT '{}', hidden INTEGER NOT NULL DEFAULT 0, removed INTEGER NOT NULL DEFAULT 0, first_at INTEGER NOT NULL, updated_at INTEGER NOT NULL)"),
       env.DB.prepare('CREATE INDEX IF NOT EXISTS idx_gp_board_mile ON gp_board(site, removed, hidden, mile)'),
       env.DB.prepare('CREATE INDEX IF NOT EXISTS idx_gp_board_vid ON gp_board(site, vid)'),
-    ]).catch((e) => { boardReady = null; throw e; });
+    ]).then(() => { boardReady = true; });
   }
   return boardReady;
 }
@@ -654,7 +654,7 @@ async function adminBoard(env, req, parts) {
 const REPORT_KINDS = ['stuck', 'looks', 'controls', 'lost', 'slow', 'idea', 'other'];
 let reportsReady = null;
 function ensureReports(env) {
-  return (reportsReady ||= env.DB.batch([
+  return (reportsReady || env.DB.batch([
     env.DB.prepare("CREATE TABLE IF NOT EXISTS gp_reports (id INTEGER PRIMARY KEY AUTOINCREMENT, key TEXT NOT NULL UNIQUE, site TEXT NOT NULL, at INTEGER NOT NULL, vid TEXT NOT NULL DEFAULT '', kind TEXT NOT NULL, text TEXT NOT NULL, contact TEXT NOT NULL DEFAULT '', info TEXT NOT NULL DEFAULT '{}', pic INTEGER NOT NULL DEFAULT 0, state TEXT NOT NULL DEFAULT 'open')"),
     env.DB.prepare('CREATE TABLE IF NOT EXISTS gp_report_img (id INTEGER PRIMARY KEY, img TEXT NOT NULL)'),
     env.DB.prepare('CREATE INDEX IF NOT EXISTS idx_gp_reports ON gp_reports(site, at)'),
@@ -662,7 +662,7 @@ function ensureReports(env) {
   ]).then(async () => {                                                  // the owner's answer (2026-12-29)
     const has = new Set((await env.DB.prepare('PRAGMA table_info(gp_reports)').all()).results.map((c) => c.name));
     for (const [c, t] of [['reply', "TEXT NOT NULL DEFAULT ''"], ['reply_at', 'INTEGER NOT NULL DEFAULT 0'], ['seen_at', 'INTEGER NOT NULL DEFAULT 0']]) if (!has.has(c)) await env.DB.prepare(`ALTER TABLE gp_reports ADD COLUMN ${c} ${t}`).run().catch((e) => { if (!/duplicate column/i.test(String(e))) throw e; });
-  }).catch((e) => { reportsReady = null; throw e; }));
+  }).then(() => { reportsReady = true; }));
 }
 const reportText = (v, n) => (typeof v === 'string' ? v.replace(/[\u0000-\u0009\u000b-\u001f\u007f]+/g, ' ').trim().slice(0, n) : '');
 function reportInfo(d) {
@@ -741,13 +741,13 @@ const DONATED = ['donation.created', 'recurring_donation.started', 'membership.s
 const GIVEN_BACK = ['donation.refunded', 'wishlist_payment.refunded'];
 let donorsReady = null;
 function ensureDonors(env) {
-  return (donorsReady ||= env.DB.batch([
+  return (donorsReady || env.DB.batch([
     env.DB.prepare("CREATE TABLE IF NOT EXISTS gp_donors (id INTEGER PRIMARY KEY AUTOINCREMENT, eh TEXT UNIQUE, ch TEXT UNIQUE, name TEXT NOT NULL DEFAULT '', hint TEXT NOT NULL DEFAULT '', hand INTEGER NOT NULL DEFAULT 0, at INTEGER NOT NULL, state TEXT NOT NULL DEFAULT 'on')"),
     env.DB.prepare("CREATE TABLE IF NOT EXISTS gp_donor_pay (pid TEXT PRIMARY KEY, donor INTEGER NOT NULL, amount REAL NOT NULL DEFAULT 0, cur TEXT NOT NULL DEFAULT '', at INTEGER NOT NULL, back INTEGER NOT NULL DEFAULT 0)"),
     env.DB.prepare('CREATE TABLE IF NOT EXISTS gp_donor_keys (kh TEXT PRIMARY KEY, donor INTEGER NOT NULL, at INTEGER NOT NULL)'),
     env.DB.prepare("CREATE TABLE IF NOT EXISTS gp_donor_hikes (donor INTEGER NOT NULL, site TEXT NOT NULL, cid TEXT NOT NULL, name TEXT NOT NULL DEFAULT '', mile REAL NOT NULL DEFAULT 0, at INTEGER NOT NULL, PRIMARY KEY (donor, site, cid))"),
     env.DB.prepare('CREATE TABLE IF NOT EXISTS gp_settings (k TEXT PRIMARY KEY, v TEXT NOT NULL)'),
-  ]).catch((e) => { donorsReady = null; throw e; }));
+  ]).then(() => { donorsReady = true; }));
 }
 const cleanMail = (v) => { const m = typeof v === 'string' ? v.trim().toLowerCase() : ''; return m.length <= 200 && /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(m) ? m : ''; };
 const mailHint = (m) => m.replace(/^(.{1,2}).*(@.*)$/, '$1…$2');
