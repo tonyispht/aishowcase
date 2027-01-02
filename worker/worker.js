@@ -555,7 +555,7 @@ function cleanName(raw) {
   if (n.length < 1 || rudeName(n)) n = 'Anonymous Hiker';
   return n;
 }
-const STAT_KEYS = ['hiked', 'up', 'down', 'nights', 'meals', 'shelters', 'falls', 'hospital', 'drinks', 'noRush', 'privies', 'catholes', 'offMi', 'yellow', 'aqua', 'walkH', 'pos', 'sec', 'selfies', 'tunes', 'noro', 'zero', 'raids', 'hangs', 'bw', 'bw0', 'bwLo', 'bwHi'];
+const STAT_KEYS = ['hiked', 'up', 'down', 'nights', 'meals', 'shelters', 'falls', 'hospital', 'drinks', 'noRush', 'privies', 'catholes', 'offMi', 'yellow', 'aqua', 'walkH', 'pos', 'sec', 'selfies', 'tunes', 'noro', 'zero', 'raids', 'hangs', 'bw', 'bw0', 'bwLo', 'bwHi', 'fps'];      // fps: the average frames a second of the hiker's last visit (owner's dashboard)
 function cleanStats(s) {
   const out = {};
   if (!s || typeof s !== 'object') return out;
