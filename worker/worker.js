@@ -685,7 +685,7 @@ async function submitReport(req, env, site, short, b, tell) {
   if (known) return { ok: true, id: short + '-' + known.id };          // the same report sent twice (a lost answer, or the waiting copy)
   const now = Date.now(), ip = await ipHash(req, env);
   if ((await env.DB.prepare('SELECT COUNT(*) AS n FROM gp_reports WHERE site=? AND at>?').bind(site, now - 86400000).first()).n >= 200) throw new HttpError(429, 'The inbox is full for today. Please try again tomorrow.');
-  await limit(env, 'gp:report', ip, 10);
+  await limit(env, 'gp:report', ip, 20);          // reports a day from one address (owner, 2027-01-02; it was 10)
   const raw = typeof b.visitor === 'string' && /^[A-Za-z0-9-]{16,64}$/.test(b.visitor) ? b.visitor : '', vid = raw ? await sha(env.SALT + 'gp:' + site + ':' + raw) : '', info = reportInfo(b.info);
   const todo = [env.DB.prepare('INSERT OR IGNORE INTO gp_reports (key,site,at,vid,kind,text,contact,info,pic) VALUES (?,?,?,?,?,?,?,?,?)').bind(key, site, now, vid, kind, text, reportText(b.contact, 80), JSON.stringify(info), img ? 1 : 0)];
   if (img) todo.push(env.DB.prepare('INSERT OR IGNORE INTO gp_report_img (id,img) SELECT id,?2 FROM gp_reports WHERE key=?1').bind(key, img));
